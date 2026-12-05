@@ -1,0 +1,20 @@
+# 白名单：默认什么都不上传，只放行下面列出的代码和文档。
+# 录音、声纹、想法、日程、设置（含 API Key）、cookies、用量、模型、日志、测试都不会进仓库。
+/*
+!/.gitignore
+!/.gitattributes
+!/.github/
+!/*.py
+!/web/
+!/requirements.txt
+!/VERSION
+!/README.md
+!/CHANGELOG.md
+!/LICENSE
+!/安装.bat
+!/启动.bat
+!/install.ps1
+
+# 界面里的设计稿不发布
+/web/demo*.html
+__pycache__/

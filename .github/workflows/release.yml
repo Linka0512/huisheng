@@ -1,0 +1,21 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 打包
+        run: |
+          V="${GITHUB_REF_NAME}"
+          git archive --format=zip --prefix="huisheng-$V/" -o "huisheng-$V.zip" HEAD
+          awk -v v="## $V" 'index($0,"## ")==1{p=(index($0,v)==1);next} p' CHANGELOG.md > notes.md
+          printf '\n---\n**安装**：下载 `huisheng-%s.zip`，解压到一个不含中文和空格的文件夹，双击 `安装.bat`，装完双击 `启动.bat`。\n**更新**：解压新版本，把里面的文件全部复制到原来的文件夹覆盖，再双击一次 `安装.bat`。录音、声纹、设置都会保留。\n' "$V" >> notes.md
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "huisheng-$GITHUB_REF_NAME.zip" --title "会声 $GITHUB_REF_NAME" --notes-file notes.md

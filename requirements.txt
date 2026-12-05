@@ -1,0 +1,24 @@
+# torch / torchaudio 由 install.ps1 按有没有 NVIDIA 显卡单独安装（GPU 版 cu124 或 CPU 版）
+funasr==1.4.29
+modelscope==1.40.3
+numpy==2.4.6
+scipy==1.17.1
+scikit-learn==1.9.1
+librosa==0.11.0
+soundfile==0.14.0
+soxr==1.2.0
+pilk==0.2.4
+pyaudiowpatch==0.2.12.9
+jieba==0.42.1
+fastapi==0.165.0
+uvicorn==0.55.0
+websockets==17.4
+pywebview==6.2.1
+anthropic==2.16.0
+openai==3.62.2
+mcp==2.3.0
+python-docx==1.2.0
+pillow==13.0.0
+qrcode==8.2
+requests==2.34.2
+yt-dlp[default]==2026.11.23
