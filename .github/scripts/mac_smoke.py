@@ -57,8 +57,7 @@ r = subprocess.run([PY, str(APP / "offline_worker.py"), str(wav), str(mdir), "1"
 for line in r.stdout.splitlines():
     print(line[:1500])
 err = [ln for ln in r.stderr.splitlines() if not ln.lstrip().startswith("- funasr")]
-print("
-".join(err[-60:]))
+print(chr(10).join(err[-60:]))
 assert r.returncode == 0, "精校失败"
 res = json.loads((mdir / "result.json").read_text(encoding="utf-8"))
 got = "".join(s["text"] for s in res["sentences"])
