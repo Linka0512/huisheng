@@ -33,11 +33,20 @@ assert server.state["platform"] == "darwin"
 step("合成测试语音")
 text = "大家好，今天我们讨论项目的进度和下周的计划。"
 voices = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout
-voice = next((v.split()[0] for v in voices.splitlines() if "zh_CN" in v), None)
-assert voice, "这台机器没有中文语音"
-wav = DATA / "say.aiff"
-subprocess.run(["say", "-v", voice, "-o", str(wav), text], check=True)
-print("voice:", voice)
+cands = [v.split()[0] for v in voices.splitlines() if "zh_CN" in v or "zh_TW" in v]
+print("中文语音：", cands)
+import soundfile as sf  # noqa: E402
+raw = DATA / "say.wav"
+voice = None
+for v in cands:     # 有的语音没下载，只会生成几毫秒的空白
+    subprocess.run(["say", "-v", v, "--file-format=WAVE", "--data-format=LEI16@16000", "-o", str(raw), text], check=False)
+    if raw.exists() and sf.info(str(raw)).duration > 1.5:
+        voice = v
+        break
+assert voice, "没有能用的中文语音"
+print("voice:", voice, f"{sf.info(str(raw)).duration:.1f} 秒")
+wav = DATA / "say.m4a"        # 转成 m4a，顺便测一下导入手机录音（走 ffmpeg）的路径
+subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-c:a", "aac", str(wav)], check=True)
 
 step("会后精校（子进程，和正式使用一样）")
 mdir = DATA / "recordings" / "smoke"
