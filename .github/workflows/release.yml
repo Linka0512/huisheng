@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: 识别模型缓存
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ci-data/models
           key: funasr-models-v1
@@ -28,6 +28,13 @@ jobs:
           .venv/bin/python -c "import platform,torch;print(platform.machine(), torch.__version__)"
           ffmpeg -version | head -1
           .venv/bin/python .github/scripts/mac_smoke.py
+      - name: 保存识别模型缓存（失败也存，下次不用重新下载）
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ci-data/models
+          key: funasr-models-v1
+        continue-on-error: true
 
   release:
     needs: macos-test

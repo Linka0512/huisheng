@@ -54,8 +54,11 @@ mdir.mkdir(parents=True, exist_ok=True)
 t = time.time()
 r = subprocess.run([PY, str(APP / "offline_worker.py"), str(wav), str(mdir), "1", "zh"],
                    capture_output=True, text=True, encoding="utf-8")
-print(r.stdout[-2000:])
-print(r.stderr[-3000:])
+for line in r.stdout.splitlines():
+    print(line[:1500])
+err = [ln for ln in r.stderr.splitlines() if not ln.lstrip().startswith("- funasr")]
+print("
+".join(err[-60:]))
 assert r.returncode == 0, "精校失败"
 res = json.loads((mdir / "result.json").read_text(encoding="utf-8"))
 got = "".join(s["text"] for s in res["sentences"])
