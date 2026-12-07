@@ -8,7 +8,8 @@ from pathlib import Path
 
 # 双击启动时用 pythonw，没有控制台：sys.stdout/stderr 是 None，
 # 模型加载的进度条、日志一写就会让程序直接退出。必须在导入其他模块前接到日志文件上。
-_LOG_DIR = Path(__file__).resolve().parent / "logs"
+import config  # noqa: E402  只有路径，不会输出东西；顺便把旧数据挪进 data 文件夹
+_LOG_DIR = config.LOG_DIR
 if sys.stdout is None or sys.stderr is None:
     _LOG_DIR.mkdir(exist_ok=True)
     _log = open(_LOG_DIR / "app.log", "a", encoding="utf-8", buffering=1)
@@ -197,7 +198,5 @@ if __name__ == "__main__":
         main()
     except Exception:  # noqa: BLE001
         traceback.print_exc()
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(
-            None, f"会声启动失败：\n\n{traceback.format_exc()[-1500:]}\n\n详细日志：{_LOG_DIR / 'app.log'}",
-            "会声", 0x10)
+        import sysutil
+        sysutil.alert("会声", f"会声启动失败：\n\n{traceback.format_exc()[-1500:]}\n\n详细日志：{_LOG_DIR / 'app.log'}")

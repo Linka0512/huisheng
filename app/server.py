@@ -20,12 +20,13 @@ from fastapi import Body, FastAPI, File, HTTPException, UploadFile, WebSocket, W
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+import sysutil
 from audio_capture import Recorder, list_devices
-from config import VERSION, FOREIGN, HOTWORDS_FILE, LANGUAGES, RECORDINGS_DIR, ROOT, SR, load_settings, save_settings
+from config import DATA, CRASH_LOG, FAVORITES_DIR, meeting_path, VERSION, FOREIGN, HOTWORDS_FILE, LANGUAGES, RECORDINGS_DIR, ROOT, SR, load_settings, save_settings
 from offline_text import PARA_CHARS, join
 
 WEB = ROOT / "web"
-_crash_log = open(ROOT / "crash.log", "a", encoding="utf-8")
+_crash_log = open(CRASH_LOG, "a", encoding="utf-8")
 faulthandler.enable(_crash_log, all_threads=True)
 app = FastAPI()
 
@@ -46,7 +47,7 @@ class Hub:
 
 
 hub = Hub()
-state = {"models": "loading", "error": None, "device": None, "version": VERSION}
+state = {"models": "loading", "error": None, "device": None, "version": VERSION, "platform": sys.platform}
 db = None                       # VoiceprintDB
 rec = None                      # 当前录音 Session
 jobs = []                       # 精校任务（最近 30 个）
@@ -65,9 +66,14 @@ class Session:
 
 
 # ================================================================ 工具
+def all_meeting_dirs():
+    ds = [p for base in (RECORDINGS_DIR, FAVORITES_DIR) for p in base.iterdir() if p.is_dir()]
+    return sorted(ds, key=lambda p: p.name, reverse=True)
+
+
 def mdir(mid):
-    d = (RECORDINGS_DIR / mid).resolve()
-    if d.parent != RECORDINGS_DIR.resolve() or not d.is_dir():
+    d = meeting_path(mid).resolve()
+    if d.parent not in (RECORDINGS_DIR.resolve(), FAVORITES_DIR.resolve()) or not d.is_dir():
         raise HTTPException(404, "会议不存在")
     return d
 
@@ -152,7 +158,7 @@ def meeting_summary(d):
         "duration": (result or {}).get("duration") or meta.get("duration"),
         "status": status, "stage": j["stage"] if j and status == "processing" else None,
         "needs": len(needs_naming(result)) if result and kind_of(meta) == "meeting" else 0, "people": people,
-        "kind": kind_of(meta), "screen": bool(meta.get("video_map")), "event": meta.get("event_id", ""),
+        "kind": kind_of(meta), "screen": bool(meta.get("video_map")), "favorite": d.parent == FAVORITES_DIR, "event": meta.get("event_id", ""),
         "tags": meta.get("tags", []), "category": meta.get("category", ""),
     }
 
@@ -160,7 +166,7 @@ def meeting_summary(d):
 def list_meetings(q="", kind=""):
     q = q.strip().lower()
     out = []
-    for d in sorted((p for p in RECORDINGS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+    for d in all_meeting_dirs():
         try:
             s = meeting_summary(d)
         except Exception:  # noqa: BLE001
@@ -186,6 +192,10 @@ def preload():
         import models
         models.vad(); models.live_asr(); models.spk()
         db = models.VoiceprintDB()
+        if load_settings()["language"] in ("zh", "mixed"):
+            import numpy as _np
+            from live_asr import recognize_final
+            recognize_final(_np.zeros(16000, _np.float32), "zh")       # 预热实时定稿用的 Paraformer
         state.update(models="ready", device="GPU" if "cuda" in models.DEVICE else "CPU")
     except Exception:  # noqa: BLE001
         state.update(models="error", error=traceback.format_exc())
@@ -194,7 +204,7 @@ def preload():
 
 def enqueue(mid, audio):
     with lock:
-        j = {"id": mid, "title": read_meta(RECORDINGS_DIR / mid)["title"], "audio": str(audio),
+        j = {"id": mid, "title": read_meta(meeting_path(mid))["title"], "audio": str(audio),
              "status": "queued", "stage": "排队中"}
         jobs.append(j)
         del jobs[:-30]
@@ -208,7 +218,7 @@ def worker():
     import sys
     while True:
         j = job_q.get()
-        d = RECORDINGS_DIR / j["id"]
+        d = meeting_path(j["id"])
         if not d.exists():
             j["status"] = "error"
             continue
@@ -425,7 +435,12 @@ def record_start(body: dict = Body(...)):
             if body.get("screen") is not None:
                 import screen
                 mons = screen.monitors()
+                if not mons:
+                    raise RuntimeError("这台电脑上暂时不能录屏（macOS 版还不支持）")
                 mon = next((m for m in mons if m["index"] == int(body["screen"])), mons[0])
+                rg = body.get("region") or {}
+                if all(isinstance(rg.get(k), int) for k in ("x", "y", "w", "h")) and rg["w"] >= 64 and rg["h"] >= 64:
+                    mon = {**rg, "name": f"自选区域（{rg['w']}×{rg['h']}）"}
                 s.screen = screen.ScreenRecorder(d / "video.mp4", mon)
                 s.screen.start()                  # 先让录屏跑起来，再开始录音，好对齐时间
             s.recorder.start()
@@ -459,7 +474,7 @@ def stop_recording():
     if not s:
         return None
     s.recorder.stop()
-    write_meta(RECORDINGS_DIR / s.id, duration=s.recorder.elapsed)
+    write_meta(meeting_path(s.id), duration=s.recorder.elapsed)
     if s.screen:
         threading.Thread(target=s.screen.stop, daemon=True).start()
 
@@ -468,11 +483,11 @@ def stop_recording():
         if s.tr:
             s.tr.close()
             time.sleep(3)          # 等最后几句翻译回来，再写进实时字幕记录
-            with open(RECORDINGS_DIR / s.id / "live.md", "w", encoding="utf-8") as fh:
+            with open(meeting_path(s.id) / "live.md", "w", encoding="utf-8") as fh:
                 for x in s.finals:
                     mm, ss = divmod(int(x["start"]), 60)
                     fh.write(f"[{mm:02d}:{ss:02d}] {x['speaker']}：{x['text']}\n" + (f"> {x['zh']}\n" if x.get("zh") else "") + "\n")
-        enqueue(s.id, RECORDINGS_DIR / s.id / "audio.wav")
+        enqueue(s.id, meeting_path(s.id) / "audio.wav")
 
     threading.Thread(target=finish, daemon=True).start()
     return s
@@ -498,7 +513,26 @@ def record_mark():
     t = s.recorder.elapsed
     m = {"start": round(max(0.0, t - 5), 2), "end": round(t, 2), "kind": "手动", "status": "on", "text": ""}
     s.marks.append(m)
-    offline.save_marks(RECORDINGS_DIR / s.id, [dict(x) for x in s.marks])
+    offline.save_marks(meeting_path(s.id), [dict(x) for x in s.marks])
+    hub.emit({"type": "mark", "id": s.id, "mark": m})
+    return m
+
+
+@app.post("/api/record/flash")
+def record_flash(body: dict = Body(...)):
+    """会议闪念：开会时临时想到的问题、想补充的话，记在这个时间点上。"""
+    import offline
+    s = rec
+    if not s:
+        raise HTTPException(409, "当前没有在录音")
+    text = (body.get("text") or "").strip()[:500]
+    if not text:
+        raise HTTPException(400, "写点什么再记")
+    t = s.recorder.elapsed
+    m = {"start": round(t, 2), "end": round(t + 1, 2), "kind": "闪念", "status": "on", "text": text,
+         "source": "user"}
+    s.marks.append(m)
+    offline.save_marks(meeting_path(s.id), [dict(x) for x in s.marks])
     hub.emit({"type": "mark", "id": s.id, "mark": m})
     return m
 
@@ -512,7 +546,7 @@ def record_pause(body: dict = Body(...)):
     s.recorder.paused = bool(body.get("paused"))
     if s.screen and was and not s.recorder.paused:      # 继续：录屏一直在录，记一个新的对齐点
         s.screen.anchor(s.recorder.elapsed)
-        write_meta(RECORDINGS_DIR / s.id, video_map=s.screen.anchors)
+        write_meta(meeting_path(s.id), video_map=s.screen.anchors)
     hub.emit({"type": "state", "state": public_state()})
     return {"paused": s.recorder.paused}
 
@@ -549,8 +583,7 @@ def public_note():
 
 
 def _beep(freqs):
-    import winsound
-    threading.Thread(target=lambda: [winsound.Beep(f, 110) for f in freqs], daemon=True).start()
+    sysutil.beep(freqs)
 
 
 def toggle_note(source="button", mic=None):
@@ -723,7 +756,7 @@ def mobile_start():
 @app.get("/api/agent")
 def agent_config():
     """给 Claude / Trae / WorkBuddy 等 Agent 用的 MCP 配置。"""
-    py = str(ROOT / ".venv" / "Scripts" / "python.exe")
+    py = sysutil.venv_python()
     script = str(ROOT / "mcp_server.py")
     cfg = {"mcpServers": {"huisheng": {"command": py, "args": [script]}}}
     return {
@@ -960,7 +993,7 @@ def open_file(mid: str, body: dict = Body(...)):
     target = {"md": d / "transcript.md", "docx": d / "transcript.docx", "folder": d}.get(body.get("what"))
     if not target or not target.exists():
         raise HTTPException(404, "文件还没生成")
-    os.startfile(target)  # noqa: S606
+    sysutil.open_path(target)
     return {"ok": True}
 
 
@@ -1018,8 +1051,14 @@ def edit_marks(mid: str, body: dict = Body(...)):
     marks = offline.load_marks(d)
     act = body.get("action")
     if act == "add":
-        marks.append({"start": float(body["start"]), "end": float(body["end"]), "kind": "手动",
-                      "status": "on", "text": body.get("text", "")})
+        kind = "闪念" if body.get("kind") == "闪念" else "手动"
+        marks.append({"start": float(body["start"]), "end": float(body["end"]), "kind": kind,
+                      "status": "on", "text": (body.get("text") or "")[:500]})
+    elif act == "edit":
+        m = next((x for x in marks if x.get("id") == body.get("id")), None)
+        if not m:
+            raise HTTPException(404, "没找到这条")
+        m["text"] = (body.get("text") or "")[:500]
     else:
         m = next((x for x in marks if x.get("id") == body.get("id")), None)
         if not m:
@@ -1244,7 +1283,7 @@ def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False):
     import minutes
     import offline
     import proofread
-    d = RECORDINGS_DIR / mid
+    d = meeting_path(mid)
     p = active_provider()
     if not p or load_result(d) is None or ai_jobs.get(mid, {}).get("status") == "running":
         return False
@@ -1261,9 +1300,12 @@ def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False):
         try:
             if do_proofread:
                 stage("AI 校对文字稿")
-                n, _ = proofread.proofread(d, p, words, progress=stage)
-                offline.write_outputs(d)
-                msg.append(f"校对改了 {n} 处")
+                try:
+                    n, _ = proofread.proofread(d, p, words, progress=stage)
+                    offline.write_outputs(d)
+                    msg.append(f"校对改了 {n} 处")
+                except llm.LLMError as e:     # 校对失败不影响翻译和纪要
+                    msg.append(f"校对没做成（{e}）")
             if do_translate:
                 import translate
                 stage("翻译成中文")
@@ -1274,7 +1316,7 @@ def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False):
             if do_minutes:
                 stage("生成纪要")
                 m = minutes.generate(d, p, words)
-                marks = [x for x in offline.load_marks(d) if x.get("kind") == "手动"]
+                marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
                 offline.save_marks(d, marks + minutes.to_marks(m))
                 renamed = apply_meeting_info(d, m["data"])
                 offline.write_outputs(d)
@@ -1358,14 +1400,140 @@ def screens():
     return screen.monitors()
 
 
+@app.post("/api/screens/pick")
+def pick_region(body: dict = Body(...)):
+    """在选中的屏幕上拖出录屏区域。会弹出一层半透明遮罩，选完自动关掉。"""
+    import subprocess
+    import screen
+    mons = screen.monitors()
+    if not mons:
+        raise HTTPException(400, "这台电脑上暂时不能录屏")
+    mon = next((m for m in mons if m["index"] == int(body.get("screen") or 0)), mons[0])
+    try:
+        r = subprocess.run([sys.executable, str(ROOT / "region_picker.py"), str(mon["x"]), str(mon["y"]), str(mon["w"]), str(mon["h"])],
+                           capture_output=True, text=True, timeout=300)
+        rg = json.loads((r.stdout or "{}").strip().splitlines()[-1] or "{}")
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        rg = {}
+    return {"region": rg or None}
+
+
+# ---------------- 收藏、清理
+def _busy(mid):
+    j = job_for(mid)
+    return (rec and rec.id == mid) or (j and j["status"] in ("queued", "running", "downloading")) or \
+        ai_jobs.get(mid, {}).get("status") == "running"
+
+
+@app.post("/api/meetings/{mid}/favorite")
+def set_favorite(mid: str, body: dict = Body(...)):
+    """收藏：整个会议文件夹挪到 data/favorites，单独存放，清理时不会动。"""
+    d = mdir(mid)
+    on = bool(body.get("on"))
+    if (d.parent == FAVORITES_DIR) == on:
+        return meeting(mid)
+    if _busy(mid):
+        raise HTTPException(409, "这场会议正在录音或整理，等整理完再收藏")
+    dst = (FAVORITES_DIR if on else RECORDINGS_DIR) / mid
+    try:
+        d.rename(dst)
+    except OSError as e:
+        raise HTTPException(409, f"挪不动文件夹（可能有文件正被打开，比如 Word 或播放器）：{e}") from e
+    hub.emit({"type": "meetings"})
+    return meeting(mid)
+
+
+MEDIA = ("audio.wav", "video.mp4", "video.webm", "video.mkv")
+
+
+def _media_files(d):
+    return [f for f in d.iterdir() if f.is_file() and (f.name in MEDIA or f.name.startswith("source."))]
+
+
+def _size(paths):
+    return sum(f.stat().st_size for f in paths if f.exists())
+
+
+@app.get("/api/storage")
+def storage():
+    out = {"meetings": 0, "favorites": 0, "total": 0, "media": 0, "fav_bytes": 0, "by_age": {}}
+    now = time.time()
+    for d in all_meeting_dirs():
+        files = [f for f in d.rglob("*") if f.is_file()]
+        size = _size(files)
+        out["total"] += size
+        if d.parent == FAVORITES_DIR:
+            out["favorites"] += 1
+            out["fav_bytes"] += size
+            continue
+        out["meetings"] += 1
+        if load_result(d) is None:
+            continue
+        media = _size(_media_files(d))
+        out["media"] += media
+        age = (now - d.stat().st_mtime) / 86400
+        for days in (7, 30, 90):
+            if age >= days:
+                out["by_age"][days] = out["by_age"].get(days, 0) + media
+    out["folder"] = str(DATA)
+    return out
+
+
+@app.post("/api/storage/clean")
+def storage_clean(body: dict = Body(...)):
+    """删掉 N 天前会议的原始录音和视频，文字稿、纪要和用来回放的压缩音频都保留；收藏的会议不动。"""
+    days = int(body.get("days") or 30)
+    now, freed, n = time.time(), 0, 0
+    for d in RECORDINGS_DIR.iterdir():
+        if not d.is_dir() or load_result(d) is None or _busy(d.name):
+            continue
+        if (now - d.stat().st_mtime) / 86400 < days:
+            continue
+        files = _media_files(d)
+        if not files:
+            continue
+        freed += _size(files)
+        for f in files:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        write_meta(d, media_cleaned=dt.datetime.now().isoformat(timespec="seconds"))
+        n += 1
+    hub.emit({"type": "meetings"})
+    return {"meetings": n, "freed": freed, **storage()}
+
+
+# ---------------- 纪要编辑
+@app.put("/api/meetings/{mid}/minutes")
+def edit_minutes(mid: str, body: dict = Body(...)):
+    """手动改纪要：整份替换 data（摘要、各条内容可增删改），重新生成重点和导出文件。"""
+    import minutes
+    import offline
+    d = mdir(mid)
+    m = minutes.load(d)
+    if not m:
+        raise HTTPException(409, "这场会议还没有纪要")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "纪要格式不对")
+    m["data"] = minutes.normalize({**m["data"], **data})
+    m["edited"] = dt.datetime.now().isoformat(timespec="seconds")
+    (d / "minutes.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
+    offline.save_marks(d, marks + minutes.to_marks(m))
+    offline.write_outputs(d)
+    return meeting(mid)
+
+
 # ---------------- 日程
 @app.get("/api/calendar")
 def cal_list(start: str = "", end: str = ""):
     import calendar_store
     xs = calendar_store.between(start, end) if start and end else calendar_store.load()
     for x in xs:
-        x["recorded"] = [{"id": m, "title": read_meta(RECORDINGS_DIR / m)["title"]}
-                         for m in x.get("meetings", []) if (RECORDINGS_DIR / m).is_dir()]
+        x["recorded"] = [{"id": m, "title": read_meta(meeting_path(m))["title"]}
+                         for m in x.get("meetings", []) if (meeting_path(m)).is_dir()]
     return xs
 
 
@@ -1426,11 +1594,7 @@ def check_reminders():
         if start - lead <= now < start + dt.timedelta(minutes=10):
             reminded.add(e["id"])
             hub.emit({"type": "event_soon", "event": e})
-            try:
-                import winsound
-                winsound.MessageBeep(0x40)
-            except Exception:  # noqa: BLE001
-                pass
+            sysutil.chime()
 
 
 # ---------------- 导出纪要
@@ -1500,7 +1664,7 @@ def video_probe(body: dict = Body(...)):
 
 def _download(mid, url, job):
     import video
-    d = RECORDINGS_DIR / mid
+    d = meeting_path(mid)
 
     def prog(pct, text):
         job["stage"] = text
@@ -1526,7 +1690,7 @@ def _download(mid, url, job):
 
 def start_download(mid, url):
     with lock:
-        j = {"id": mid, "title": read_meta(RECORDINGS_DIR / mid)["title"], "audio": None,
+        j = {"id": mid, "title": read_meta(meeting_path(mid))["title"], "audio": None,
              "status": "downloading", "stage": "开始下载"}
         jobs.append(j)
         del jobs[:-30]
@@ -1703,7 +1867,7 @@ def usage(days: int = 30):
     for r in reversed(rows[-30:]):
         m = r.get("meeting", "")
         if m and m not in titles:
-            dd = RECORDINGS_DIR / m
+            dd = meeting_path(m)
             titles[m] = read_meta(dd)["title"] if dd.is_dir() else "（已删除的会议）"
         recent.append({**{k: r.get(k) for k in ("ts", "provider", "model", "purpose", "input_tokens", "cache_read",
                                                    "cache_write", "output_tokens", "cost", "currency", "seconds")},
@@ -1772,7 +1936,7 @@ def rename_voiceprint(name: str, body: dict = Body(...)):
     merged = new in db.vecs and new != name
     db.rename(name, new)
     changed = 0
-    for d in RECORDINGS_DIR.iterdir():          # 过去会议里认出来/起过名的这个人，也一起改
+    for d in all_meeting_dirs():                # 过去会议里认出来/起过名的这个人，也一起改
         res = load_result(d) if d.is_dir() else None
         if not res:
             continue

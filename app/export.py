@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -19,6 +20,10 @@ BROWSERS = [
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 ]
 
 
@@ -89,13 +94,23 @@ def markdown(d):
         md += [">", "> " + " ".join(f"#{tag}" for tag in meta["tags"])]
     if meta.get("video_url"):
         md += [">", f"> 视频：{meta['video_url']}"]
+    if x.get("headline"):
+        md += ["", f"**{x['headline']}**"]
     md += ["", "## 摘要", "", x.get("summary", ""), ""]
+    dg = x.get("diagram")
+    if dg:
+        md += ["## 结构图", "", f"- **{dg['root']}**"]
+        for b in dg["branches"]:
+            md.append(f"  - {b['label']}" + ("：" + " → ".join(b["items"]) if b["kind"] == "chain" else ""))
+            if b["kind"] != "chain":
+                md += [f"    - {i}" for i in b["items"]]
+        md.append("")
     if x.get("chapters"):
         md += ["## 分段", ""] + [f"- {t(c.get('start_sec'))} {c['label']}" for c in x["chapters"]] + [""]
     for title, key, fmt in SECTIONS:
         if x.get(key):
             box = "[ ] " if key == "todos" else ""
-            md += [f"## {title}", ""] + [f"- {box}{fmt(i)} {t(i.get('start_sec'))}" for i in x[key]] + [""]
+            md += [f"## {title}", ""] + [f"- {box}{'⭐ ' if i.get('important') else ''}{fmt(i)} {t(i.get('start_sec'))}" for i in x[key]] + [""]
     if x.get("topics"):
         md += ["## 议题", ""] + [f"- {t(i.get('start_sec'))} **{i['title']}**：{i['summary']}" for i in x["topics"]] + [""]
     md += ["---", "", f"由 会声 整理 · {mins.get('model', '')}"]
@@ -130,8 +145,41 @@ h2 b{font:12px JBM,monospace;color:rgba(237,234,227,.3);font-weight:400}
 .chap div{display:flex;gap:8px;align-items:baseline;background:#161614;border:1px solid rgba(237,234,227,.075);border-radius:9px;padding:5px 11px}
 .chap .tm{padding:0;font-size:11.5px}
 .topic b{font-weight:500;color:#EDEAE3;margin-right:6px}
+.head1{margin-top:26px;font-size:19px;font-weight:500;line-height:1.5;padding-left:14px;border-left:3px solid #FF5A1F}
+mark{background:rgba(242,193,78,.18);color:#F2C14E;border-radius:4px;padding:0 3px}
+.row.imp p{color:#EDEAE3;font-weight:500}
+.row.imp .tm::before{content:"★ ";color:#F2C14E}
+.dg{display:flex;align-items:center;gap:0;margin-top:6px}
+.dg .root{flex:none;max-width:150px;padding:12px 14px;border-radius:12px;background:#EDEAE3;color:#0F0F0D;font-weight:500;text-align:center}
+.dg .brs{flex:1;display:flex;flex-direction:column;gap:10px;padding-left:22px;border-left:1.5px solid rgba(237,234,227,.25);margin-left:18px}
+.dg .br{display:flex;align-items:flex-start;gap:12px;position:relative}
+.dg .br::before{content:"";position:absolute;left:-22px;top:15px;width:18px;height:1.5px;background:rgba(237,234,227,.25)}
+.dg .bl{flex:none;min-width:84px;padding:5px 10px;border-radius:8px;background:#252521;font-size:13px;font-weight:500}
+.dg .leaves{display:flex;flex-wrap:wrap;gap:6px}
+.dg .leaves span,.dg .chain span{font-size:12.5px;padding:4px 9px;border-radius:7px;background:#161614;border:1px solid rgba(237,234,227,.1);color:rgba(237,234,227,.86)}
+.dg .chain{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.dg .chain span{border-color:rgba(143,179,255,.4)}
+.dg .chain i{font-style:normal;color:#8FB3FF}
 .foot{margin-top:38px;padding-top:16px;border-top:1px solid rgba(237,234,227,.075);font-size:11.5px;color:rgba(237,234,227,.34);display:flex;justify-content:space-between}
 """
+
+
+def bold(escaped):
+    """**重点** → 加粗高亮（输入已经转义过）。"""
+    return re.sub(r"\*\*(.+?)\*\*", r"<mark></mark>", escaped)
+
+
+def diagram_html(dg):
+    """导图 + 逻辑图：中心主题在左，分支在右；并列的分支列成一组，链路分支用箭头串起来。"""
+    e = html.escape
+    rows = []
+    for b in dg.get("branches", []):
+        if b.get("kind") == "chain":
+            body = "<div class=chain>" + "<i>→</i>".join(f"<span>{e(t)}</span>" for t in b["items"]) + "</div>"
+        else:
+            body = "<div class=leaves>" + "".join(f"<span>{e(t)}</span>" for t in b["items"]) + "</div>"
+        rows.append(f"<div class='br {e(b.get('kind', 'list'))}'><div class=bl>{e(b['label'])}</div>{body}</div>")
+    return f"<div class=dg><div class=root>{e(dg.get('root', ''))}</div><div class=brs>{''.join(rows)}</div></div>"
 
 
 def page_html(d):
@@ -143,7 +191,11 @@ def page_html(d):
          f"<div class=info>{e(_info_line(meta, result, people))}</div>"]
     if meta.get("tags"):
         h.append("<div class=tags>" + "".join(f"<span>{e(t)}</span>" for t in meta["tags"]) + "</div>")
-    h.append(f"<div class=sum>{e(x.get('summary', ''))}</div>")
+    if x.get("headline"):
+        h.append(f"<div class=head1>{e(x['headline'])}</div>")
+    h.append(f"<div class=sum>{bold(e(x.get('summary', '')))}</div>")
+    if x.get("diagram"):
+        h.append("<h2>结构图</h2>" + diagram_html(x["diagram"]))
     if x.get("chapters"):
         h.append(f"<h2>分段<b>{len(x['chapters'])}</b></h2><div class=chap>" + "".join(
             f"<div><span class=tm>{clock(c.get('start_sec'))}</span>{e(c['label'])}</div>" for c in x["chapters"]) + "</div>")
@@ -156,9 +208,9 @@ def page_html(d):
             if key == "todos":
                 tags = (f"<span class='who o'>{e(i['owner'])}</span>" if i.get("owner") else "") + \
                        (f"<span class='who d'>{e(i['due'])}</span>" if i.get("due") else "")
-                h.append(f"<div class='row todo'><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['task'])}{tags}</p></div>")
+                h.append(f"<div class='row todo{' imp' if i.get('important') else ''}'><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['task'])}{tags}</p></div>")
             else:
-                h.append(f"<div class=row><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['text'])}</p></div>")
+                h.append(f"<div class='row{' imp' if i.get('important') else ''}'><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['text'])}</p></div>")
     if x.get("topics"):
         h.append(f"<h2>议题<b>{len(x['topics'])}</b></h2>")
         h += [f"<div class='row topic'><span class=tm>{clock(i.get('start_sec'))}</span><p><b>{e(i['title'])}</b>{e(i['summary'])}</p></div>"
@@ -208,6 +260,12 @@ def image(d, out_png):
 
 def copy_image_to_clipboard(png):
     """把图片放进剪贴板（可以直接粘贴到微信、飞书）。"""
+    if sys.platform == "darwin":
+        r = subprocess.run(["osascript", "-e", f'set the clipboard to (read (POSIX file "{Path(png)}") as «class PNGf»)'],
+                           capture_output=True, timeout=30)
+        if r.returncode:
+            raise ExportError("复制到剪贴板失败")
+        return
     ps = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
           f"$i=[System.Drawing.Image]::FromFile('{Path(png)}');[System.Windows.Forms.Clipboard]::SetImage($i);$i.Dispose()")
     r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, timeout=30,
@@ -217,5 +275,6 @@ def copy_image_to_clipboard(png):
 
 
 def reveal(path):
-    """在资源管理器里打开所在文件夹并选中文件。"""
-    subprocess.Popen(["explorer", "/select,", str(path)])
+    """在资源管理器 / 访达里打开所在文件夹并选中文件。"""
+    import sysutil
+    sysutil.reveal(path)

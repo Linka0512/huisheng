@@ -1,4 +1,7 @@
-"""录音：同时采集麦克风与系统声音（WASAPI loopback），按统一时钟对齐。
+"""录音：同时采集麦克风与系统声音，按统一时钟对齐。
+
+- Windows：系统声音用 WASAPI loopback（pyaudiowpatch）
+- macOS：系统没有现成的“电脑声音”输入，装了 BlackHole 这类虚拟声卡时把它当作系统声音（sounddevice）
 
 - 保存为 16kHz 双声道 WAV：左声道=麦克风，右声道=系统声音
 - 通过 on_audio 回调实时输出混合后的单声道音频，供实时转写使用
@@ -6,16 +9,28 @@
 import threading
 import time
 
+import sys
+
 import numpy as np
-import pyaudiowpatch as pyaudio
 import soundfile as sf
 import soxr
 
 from config import SR
 
+IS_WIN = sys.platform == "win32"
+if IS_WIN:
+    import pyaudiowpatch as pyaudio
+else:
+    import sounddevice as sd
+
+# macOS 上这些名字的输入设备是“虚拟声卡”，用来录电脑里放出来的声音
+VIRTUAL = ("blackhole", "loopback", "soundflower", "vb-cable", "background music")
+
 
 def list_devices():
     """返回 (麦克风列表, 系统声音列表, 默认麦克风 index, 默认系统声音 index)。"""
+    if not IS_WIN:
+        return _list_devices_sd()
     p = pyaudio.PyAudio()
     try:
         wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
@@ -38,19 +53,48 @@ def list_devices():
         p.terminate()
 
 
+def _list_devices_sd():
+    mics, loops = [], []
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] <= 0:
+            continue
+        item = {"index": i, "name": d["name"], "defaultSampleRate": d["default_samplerate"],
+                "maxInputChannels": d["max_input_channels"]}
+        (loops if any(v in d["name"].lower() for v in VIRTUAL) else mics).append(item)
+    try:
+        default_mic = int(sd.default.device[0])
+    except (TypeError, ValueError):
+        default_mic = -1
+    if default_mic not in [m["index"] for m in mics]:
+        default_mic = mics[0]["index"] if mics else -1
+    return mics, loops, default_mic, (loops[0]["index"] if loops else -1)
+
+
 class _Source:
     """一个音频输入源：回调中降为单声道并重采样到 16k，放入缓冲区。"""
 
     def __init__(self, p, device_index):
-        dev = p.get_device_info_by_index(device_index)
+        if IS_WIN:
+            dev = p.get_device_info_by_index(device_index)
+        else:
+            d = sd.query_devices(device_index)
+            dev = {"name": d["name"], "defaultSampleRate": d["default_samplerate"],
+                   "maxInputChannels": d["max_input_channels"]}
         self.name = dev["name"]
         self.rate = int(dev["defaultSampleRate"])
         self.ch = max(1, int(dev["maxInputChannels"]))
+        if not IS_WIN:
+            self.ch = min(self.ch, 2)      # 虚拟声卡可能报几十个声道，只取前两个
         self.rs = soxr.ResampleStream(self.rate, SR, 1, dtype="float32")
         self.lock = threading.Lock()
         self.chunks = []
         self.n = 0
         self.level = 0.0
+        if not IS_WIN:
+            self.stream = sd.InputStream(device=device_index, channels=self.ch, samplerate=self.rate,
+                                         dtype="float32", blocksize=int(self.rate * 0.05), callback=self._cb_sd)
+            self.stream.start()
+            return
         self.stream = p.open(
             format=pyaudio.paFloat32, channels=self.ch, rate=self.rate,
             input=True, input_device_index=device_index,
@@ -63,6 +107,12 @@ class _Source:
             self.chunks.append(y)
             self.n += len(y)
         return (None, pyaudio.paContinue)
+
+    def _cb_sd(self, indata, frames, info, status):
+        y = self.rs.resample_chunk(indata.mean(axis=1).astype(np.float32))
+        with self.lock:
+            self.chunks.append(y)
+            self.n += len(y)
 
     def take(self, n):
         """取出 n 个采样；不足补零（loopback 在无声音播放时不产生数据）。"""
@@ -83,7 +133,10 @@ class _Source:
 
     def close(self):
         try:
-            self.stream.stop_stream()
+            if IS_WIN:
+                self.stream.stop_stream()
+            else:
+                self.stream.stop()
             self.stream.close()
         except Exception:
             pass
@@ -107,7 +160,7 @@ class Recorder:
     def start(self):
         if self.mic_index is None and self.loop_index is None:
             raise ValueError("至少选择一个音频来源")
-        self.p = pyaudio.PyAudio()
+        self.p = pyaudio.PyAudio() if IS_WIN else None
         if self.mic_index is not None:
             self.mic = _Source(self.p, self.mic_index)
         if self.loop_index is not None:
@@ -151,4 +204,5 @@ class Recorder:
             if src:
                 src.close()
         self.writer.close()
-        self.p.terminate()
+        if self.p:
+            self.p.terminate()

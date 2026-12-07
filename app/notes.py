@@ -10,9 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from config import ROOT, SR
+from config import NOTES_DIR, SR
 
-NOTES_DIR = ROOT / "notes"
 NOTES_DIR.mkdir(exist_ok=True)
 INDEX = NOTES_DIR / "notes.json"
 KINDS = ["想法", "待办", "问题", "灵感", "提醒", "其他"]

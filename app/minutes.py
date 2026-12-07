@@ -18,31 +18,50 @@ _ITEM = lambda **props: {  # noqa: E731
     "type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 _SEC = {"type": "integer", "description": "这件事在会议里开始讨论的秒数，取对应那一行开头的 t 值"}
 CATEGORIES = ["例会", "项目讨论", "评审", "客户沟通", "商务洽谈", "面试", "培训分享", "演讲 / 视频", "头脑风暴", "一对一", "其他"]
+_IMP = {"type": "boolean", "description": "是不是最关键的几条之一（整份纪要里最多三五条为 true），界面上会突出显示"}
+DIAGRAM = {
+    "type": "object",
+    "description": "把摘要的内容结构画成图：中心主题 + 若干分支。分支里是并列的几件事用 list（画成导图）；"
+                   "是有先后、因果、步骤的一条链路用 chain（画成逻辑图，按顺序排列）",
+    "properties": {
+        "root": {"type": "string", "description": "中心主题，不超过 12 个字"},
+        "branches": {"type": "array", "description": "3 到 6 个分支", "items": {
+            "type": "object", "properties": {
+                "label": {"type": "string", "description": "分支名，不超过 10 个字"},
+                "kind": {"type": "string", "enum": ["list", "chain"]},
+                "items": {"type": "array", "items": {"type": "string"}, "description": "2 到 5 个短语，每个不超过 16 个字；chain 按先后顺序"},
+            }, "required": ["label", "kind", "items"], "additionalProperties": False}},
+    },
+    "required": ["root", "branches"], "additionalProperties": False,
+}
 SCHEMA = {
     "type": "object",
     "properties": {
+        "headline": {"type": "string", "description": "一句话结论：这场会最重要的结果，不超过 40 个字"},
         "title": {"type": "string", "description": "给这场会议起的名字，8 到 20 个字，让人一看就知道是哪场会"},
         "category": {"type": "string", "enum": CATEGORIES, "description": "会议类型"},
         "tags": {"type": "array", "items": {"type": "string"},
                  "description": "3 到 6 个标签：项目名、客户/公司名、产品、主题词，方便以后搜索。每个不超过 8 个字"},
-        "summary": {"type": "string", "description": "这场会议讲了什么、得出了什么，3 到 6 句话"},
+        "summary": {"type": "string", "description": "这场会议讲了什么、得出了什么，3 到 6 句话；把 2 到 5 个最关键的词或短语用 **…** 包起来"},
+        "diagram": DIAGRAM,
         "chapters": {"type": "array",
                      "description": "按时间顺序把整场会切成几段（一般 3 到 10 段，从头覆盖到尾），每段在讲一件事",
                      "items": _ITEM(start_sec=_SEC,
                                     label={"type": "string", "description": "这一段在讲什么：2 到 10 个字的短词或短句"})},
         "topics": {"type": "array", "description": "按时间顺序的议题",
                    "items": _ITEM(title={"type": "string"}, start_sec=_SEC, summary={"type": "string"})},
-        "decisions": {"type": "array", "description": "会上明确定下来的事",
-                      "items": _ITEM(text={"type": "string"}, start_sec=_SEC)},
+        "decisions": {"type": "array", "description": "会上明确定下来的结论（不需要谁去执行的）",
+                      "items": _ITEM(text={"type": "string"}, important=_IMP, start_sec=_SEC)},
         "todos": {"type": "array", "description": "会后要做的具体事情",
                   "items": _ITEM(task={"type": "string"},
                                  owner={"type": "string", "description": "负责人；会上没说就留空字符串"},
                                  due={"type": "string", "description": "截止时间；会上没说就留空字符串"},
-                                 start_sec=_SEC)},
+                                 important=_IMP, start_sec=_SEC)},
         "issues": {"type": "array", "description": "还没解决的问题、风险、分歧",
-                   "items": _ITEM(text={"type": "string"}, start_sec=_SEC)},
+                   "items": _ITEM(text={"type": "string"}, important=_IMP, start_sec=_SEC)},
     },
-    "required": ["title", "category", "tags", "summary", "chapters", "topics", "decisions", "todos", "issues"],
+    "required": ["title", "category", "tags", "headline", "summary", "diagram", "chapters", "topics", "decisions",
+                 "todos", "issues"],
     "additionalProperties": False,
 }
 
@@ -61,9 +80,15 @@ TASK = """请为这场会议写纪要，面向没参加会议、想在一分钟�
 - 摘要讲清楚讨论了什么、结论是什么；
 - 把整场会按时间切成几段，每段用一个短词或短句说明在讲什么（会显示在录音时间轴上）；
 - 议题按时间顺序，每个议题一两句话；
+- 一句话结论写这场会最重要的结果；摘要里把最关键的词用 **…** 标出来，让人扫一眼就抓住重点；
+- 把摘要的内容画成一张图：并列的几件事用导图分支（list），有先后、因果、步骤的用逻辑链（chain）；
+- 决定、待办、问题三类不要重复，同一件事只放一处：
+  · 定下来、而且要有人去做的 → 只写进待办（写成动作）；
+  · 定下来、但不需要谁去执行的结论 → 写进决定；
+  · 没定下来、有疑问、有风险、有分歧的 → 写进问题；
 - 决定只写会上真正定下来的；只是提议或讨论过的，不算决定；
 - 待办写成可执行的动作，负责人用发言人的名字；
-- 问题写还悬而未决的风险、疑问和分歧。
+- 每类里最关键的一两条把 important 设为 true，其余为 false。
 没有的项就给空数组。每一项的 start_sec 填它在文字稿里对应那一行的 t 值。"""
 
 # ---------------- 视频（讲座、访谈、教程等内容）：不需要决定和待办，要的是要点和分段
@@ -71,17 +96,19 @@ VIDEO_SCHEMA = {
     "type": "object",
     "properties": {
         "tags": SCHEMA["properties"]["tags"],
-        "summary": {"type": "string", "description": "这个视频讲了什么、核心观点是什么，3 到 6 句话"},
+        "headline": {"type": "string", "description": "一句话说清这个视频的核心观点，不超过 40 个字"},
+        "summary": {"type": "string", "description": "这个视频讲了什么、核心观点是什么，3 到 6 句话；把 2 到 5 个最关键的词或短语用 **…** 包起来"},
+        "diagram": DIAGRAM,
         "chapters": {"type": "array",
                      "description": "按时间顺序把视频切成几段（一般 4 到 12 段，从头覆盖到尾），每段在讲一件事",
                      "items": _ITEM(start_sec=_SEC,
                                     label={"type": "string", "description": "这一段在讲什么：2 到 12 个字的短词或短句"})},
         "key_points": {"type": "array", "description": "最值得记住的要点、观点、方法、数据，按时间顺序，一般 5 到 12 条",
-                       "items": _ITEM(text={"type": "string"}, start_sec=_SEC)},
+                       "items": _ITEM(text={"type": "string"}, important=_IMP, start_sec=_SEC)},
         "quotes": {"type": "array", "description": "值得摘抄的原话（金句），用中文写，0 到 6 条",
                    "items": _ITEM(text={"type": "string"}, start_sec=_SEC)},
     },
-    "required": ["tags", "summary", "chapters", "key_points", "quotes"],
+    "required": ["tags", "headline", "summary", "diagram", "chapters", "key_points", "quotes"],
     "additionalProperties": False,
 }
 VIDEO_CONTEXT = """你是用户的视频笔记助手。下面是一个视频由语音识别得到的文字稿：每行是“[t=秒数] 说话人：内容”，外语视频后面附有中文翻译。
@@ -94,7 +121,9 @@ VIDEO_CONTEXT = """你是用户的视频笔记助手。下面是一个视频由�
 VIDEO_TASK = """请为这个视频做笔记，面向想快速看懂、以后还要回来找内容的人：
 - 摘要讲清楚视频讲了什么、核心观点是什么；
 - 把视频按时间切成几段，每段用一个短词或短句说明在讲什么（会显示在视频时间轴上）；
-- 要点写最值得记住的观点、方法、数据；
+- 一句话写出核心观点；摘要里把最关键的词用 **…** 标出来；
+- 把内容画成一张图：并列的几点用导图分支（list），有先后、因果、步骤的用逻辑链（chain）；
+- 要点写最值得记住的观点、方法、数据，最关键的一两条 important 设为 true；
 - 金句摘几句值得引用的原话，用中文写；
 - 打几个方便以后搜索的标签。
 没有的项就给空数组。每一项的 start_sec 填它在文字稿里对应那一行的 t 值。"""
@@ -146,15 +175,72 @@ def context(meeting_dir, hotwords=""):
     return sys + f"\n\n<文字稿>\n{transcript}\n</文字稿>"
 
 
-def generate(meeting_dir, provider, hotwords=""):
-    meeting_dir = Path(meeting_dir)
-    _, task, schema = _spec(meeting_dir)
-    data, usage = llm.call(provider, context(meeting_dir, hotwords), [{"role": "user", "content": task}],
-                           schema, max_tokens=32000, purpose="纪要", meeting=meeting_dir.name, cache=True)
-    for k in ("topics", "decisions", "todos", "issues", "chapters", "tags", "key_points", "quotes"):   # 非结构化输出的模型偶尔缺字段
+def flash_notes(meeting_dir):
+    """开会时随手记的闪念（问题、补充）。"""
+    try:
+        marks = json.loads((Path(meeting_dir) / "marks.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [m for m in marks if m.get("kind") == "闪念" and m.get("text")]
+
+
+def task_text(meeting_dir):
+    task = _spec(meeting_dir)[1]
+    notes = flash_notes(meeting_dir)
+    if notes:
+        task += ("\n\n用户开会时随手记下的问题和补充（[t=秒数] 内容）。请在纪要里体现：会上没有答案的问题放进“问题”，"
+                 "补充的信息放进摘要或对应的条目：\n" + "\n".join(f"[t={int(m['start'])}] {m['text']}" for m in notes))
+    return task
+
+
+def _norm(t):
+    return "".join(ch for ch in str(t).lower() if ch.isalnum())
+
+
+def _dup(a, b):
+    import difflib
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return False
+    return a in b or b in a or difflib.SequenceMatcher(None, a, b).ratio() >= 0.6
+
+
+def normalize(data):
+    """补齐字段、去掉决定 / 问题里和待办重复的条目。"""
+    for k in ("topics", "decisions", "todos", "issues", "chapters", "tags", "key_points", "quotes"):
         if not isinstance(data.get(k), list):
             data[k] = []
-    data.setdefault("summary", "")
+    for k in ("summary", "headline"):
+        data[k] = str(data.get(k) or "").strip()
+    for k in ("decisions", "todos", "issues", "key_points"):
+        for it in data[k]:
+            it["important"] = bool(it.get("important"))
+    todos = [t.get("task", "") for t in data["todos"]]
+    data["decisions"] = [x for x in data["decisions"] if not any(_dup(x.get("text", ""), t) for t in todos)]
+    data["issues"] = [x for x in data["issues"]
+                      if not any(_dup(x.get("text", ""), t) for t in todos + [d.get("text", "") for d in data["decisions"]])]
+    dg = data.get("diagram")
+    if not isinstance(dg, dict) or not dg.get("branches"):
+        data["diagram"] = None
+    else:
+        dg["branches"] = [b for b in dg["branches"] if isinstance(b, dict) and b.get("label") and b.get("items")][:8]
+        for b in dg["branches"]:
+            b["kind"] = "chain" if b.get("kind") == "chain" else "list"
+            b["items"] = [str(i) for i in b["items"]][:8]
+    return data
+
+
+def generate(meeting_dir, provider, hotwords=""):
+    meeting_dir = Path(meeting_dir)
+    _, _, schema = _spec(meeting_dir)
+    task = task_text(meeting_dir)
+    try:
+        data, usage = llm.call(provider, context(meeting_dir, hotwords), [{"role": "user", "content": task}],
+                               schema, max_tokens=32000, purpose="纪要", meeting=meeting_dir.name, cache=True)
+    except llm.Truncated:
+        data, usage = llm.call(provider, context(meeting_dir, hotwords), [{"role": "user", "content": task}],
+                               schema, max_tokens=64000, purpose="纪要", meeting=meeting_dir.name, cache=True)
+    data = normalize(data)
     data["title"] = str(data.get("title") or "").strip()[:40]
     data["category"] = data.get("category") if data.get("category") in CATEGORIES else "其他"
     data["tags"] = [str(t).strip()[:12] for t in data["tags"] if str(t).strip()][:6]
@@ -165,7 +251,7 @@ def generate(meeting_dir, provider, hotwords=""):
         "created": dt.datetime.now().isoformat(timespec="seconds"),
         "usage": {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read", "cache_write")},
         "cost": usage["cost"], "currency": usage["currency"], "cost_usd": usage["cost_usd"],
-        "data": data,
+        "data": data, "task": task,
     }
     (meeting_dir / "minutes.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     return out
@@ -238,6 +324,8 @@ def ask(meeting_dir, provider, question, hotwords=""):
     if chat["minutes_text"]:
         # 和生成纪要那次请求的用户消息一字不差（OpenAI 兼容协议会在后面附上 JSON 格式要求），前缀缓存能多命中一段
         _, task0, schema0 = _spec(meeting_dir)
+        task0 = chat.get("task") or (load(meeting_dir) or {}).get("task") or task0
+        chat["task"] = task0
         task = task0 if provider["protocol"] == "anthropic" else task0 + llm._schema_note(schema0)
         msgs += [{"role": "user", "content": task}, {"role": "assistant", "content": chat["minutes_text"]}]
     for t in chat["turns"]:

@@ -1,4 +1,4 @@
-# torch / torchaudio 由 install.ps1 按有没有 NVIDIA 显卡单独安装（GPU 版 cu124 或 CPU 版）
+# torch / torchaudio 由安装脚本单独安装：Windows 按有没有 NVIDIA 显卡选 GPU 版 cu124 或 CPU 版；macOS 用官方版
 funasr==1.4.29
 modelscope==1.40.3
 numpy==2.4.6
@@ -7,8 +7,9 @@ scikit-learn==1.9.1
 librosa==0.11.0
 soundfile==0.14.0
 soxr==1.2.0
-pilk==0.2.4
-pyaudiowpatch==0.2.12.9
+pilk==0.2.4; sys_platform == "win32"
+pyaudiowpatch==0.2.12.9; sys_platform == "win32"
+sounddevice==0.5.6; sys_platform != "win32"
 jieba==0.42.1
 fastapi==0.165.0
 uvicorn==0.55.0

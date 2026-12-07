@@ -3,13 +3,17 @@
 首选的组合被别的程序占用时，自动换成备选里第一个可用的；设置里可以随时改，立即生效。
 """
 import ctypes
+import sys
 import threading
-from ctypes import wintypes
+
+SUPPORTED = sys.platform == "win32"
+if SUPPORTED:
+    from ctypes import wintypes
 
 WM_HOTKEY, WM_APP = 0x0312, 0x8000
 MODS = {"Ctrl": 0x0002, "Alt": 0x0001, "Shift": 0x0004, "Win": 0x0008}
 NOREPEAT = 0x4000
-CHOICES = ["Ctrl+Alt+Space", "Ctrl+Alt+N", "Ctrl+Shift+Space", "Alt+Shift+N", "Ctrl+Alt+J", "F9"]
+CHOICES = ["Ctrl+Alt+Space", "Ctrl+Alt+N", "Ctrl+Shift+Space", "Alt+Shift+N", "Ctrl+Alt+J", "F9"] if SUPPORTED else []
 VKS = {"Space": 0x20, **{f"F{i}": 0x6F + i for i in range(1, 13)}}
 
 state = {"label": "", "ok": None, "error": "", "wanted": ""}
@@ -46,6 +50,9 @@ def _apply(user32, wanted):
 
 
 def start(callback, wanted="Ctrl+Alt+Space"):
+    if not SUPPORTED:
+        state.update(label="", ok=False, wanted=wanted, error="macOS 版暂时没有全局快捷键，可以在「想法」页点按钮开始记")
+        return
     def loop():
         user32 = ctypes.windll.user32
         _thread["id"] = ctypes.windll.kernel32.GetCurrentThreadId()
@@ -68,6 +75,8 @@ def start(callback, wanted="Ctrl+Alt+Space"):
 
 def change(label, timeout=2.0):
     """换快捷键（在快捷键线程里重新注册），返回最新状态。"""
+    if not SUPPORTED:
+        raise RuntimeError("macOS 版暂时没有全局快捷键")
     _parse(label)
     if not _thread["id"]:
         raise RuntimeError("快捷键还没启动")

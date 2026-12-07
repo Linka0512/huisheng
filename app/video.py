@@ -9,8 +9,7 @@ import time
 from http.cookies import SimpleCookie
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-COOKIE_DIR = ROOT / "cookies"
+from config import COOKIE_DIR
 COOKIE_DIR.mkdir(exist_ok=True)
 
 SITES = {

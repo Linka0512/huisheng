@@ -37,11 +37,25 @@ SYSTEM = """你在校对一份会议的语音识别文字稿。识别把声音�
 - 每句话前面的 [编号] 是句子编号，返回时用它指明改的是哪一句，text 是这一句改好后的完整内容（不含编号）；
 - 没有错的句子不要返回。"""
 
-CHUNK_CHARS = 3000          # 每次发给模型的文字量，太大容易漏改
+CHUNK_CHARS = 2000          # 每次发给模型的文字量，太大容易漏改
 
 
 def _similar(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _ask(provider, ctx, chunk, meeting, usages):
+    """校对一块；输出被截断就拆成两半分别校对。"""
+    user = ctx + "\n\n文字稿：\n" + "\n".join(line for _, line in chunk)
+    try:
+        data, usage = llm.complete_json(provider, SYSTEM, user, SCHEMA, max_tokens=32000, purpose="校对", meeting=meeting)
+    except llm.Truncated:
+        if len(chunk) < 4:
+            raise
+        h = len(chunk) // 2
+        return _ask(provider, ctx, chunk[:h], meeting, usages) + _ask(provider, ctx, chunk[h:], meeting, usages)
+    usages.append(usage)
+    return data.get("fixes", []) or []
 
 
 def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
@@ -67,17 +81,23 @@ def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
     ctx = f"会议：{result.get('meeting', '')}。发言人：{'、'.join(names)}。"
     if hotwords:
         ctx += f"\n这些词在会上可能出现，同音的错字请按它们改：{hotwords}"
-    changed, usages = 0, []
+    changed, usages, failed = 0, [], []
     for n, chunk in enumerate(chunks, 1):
         progress(f"AI 校对 {n}/{len(chunks)}")
         ids = {i for i, _ in chunk}
-        user = ctx + "\n\n文字稿：\n" + "\n".join(line for _, line in chunk)
-        data, usage = llm.complete_json(provider, SYSTEM, user, SCHEMA, max_tokens=16000, purpose="校对", meeting=Path(meeting_dir).name)
-        usages.append(usage)
-        for fx in data.get("fixes", []):
+        try:
+            fixes = _ask(provider, ctx, chunk, Path(meeting_dir).name, usages)
+        except llm.LLMError as e:          # 这一段校不了就跳过，不影响其他段和后面的纪要
+            failed.append(str(e))
+            continue
+        for fx in fixes:
             i, text = fx.get("id"), (fx.get("text") or "").strip()
             if i not in ids or not text:
                 continue
+            for nm in names:                  # 模型有时把“[i] 姓名：”的姓名也抄进来
+                for sep in ("：", ":"):
+                    if text.startswith(nm + sep):
+                        text = text[len(nm) + 1:].strip()
             s = sents[i]
             orig = s.get("orig") or s["text"]
             if text == orig:
@@ -88,6 +108,8 @@ def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
             s.setdefault("orig", orig)
             s["text"] = text
             changed += 1
+    if failed and not usages:
+        raise llm.LLMError(failed[0])
     result["proofread"] = {"changed": changed, "provider": usages[-1]["provider"] if usages else "",
                            "model": usages[-1]["model"] if usages else ""}
     f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

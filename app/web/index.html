@@ -72,6 +72,7 @@
           <div class="field" id="scrField" hidden>
             <span>录哪块屏幕</span>
             <div class="seg" id="fScreen"></div>
+            <div class="reg-row"><span id="regInfo">录整块屏幕</span><button class="btn sec sm" id="regPick">框选区域…</button><button class="btn gh sm" id="regClear" hidden>改回整块屏幕</button></div>
             <div class="hint">会录下这块屏幕上的所有内容，包括弹出的消息。录屏时会同时录麦克风和电脑声音</div>
           </div>
           <div class="field" id="modeField">
@@ -104,11 +105,13 @@
         <div class="live-bar">
           <span class="sub" id="liveSub">实时字幕，停止后自动整理成文字稿</span>
           <button class="btn sec sm" id="markBtn">★ 标记重点<span class="kbd">Ctrl M</span></button>
+          <button class="btn gh sm tgl" id="hiLive" title="加亮数字、时间、人名术语和“决定、截止、负责”这类词">重点词</button>
           <button class="btn gh sm" id="pauseBtn">暂停</button>
         </div>
         <div class="card tracks" id="tracks"></div>
         <div class="feed-wrap" id="feedWrap"><div class="feed" id="feed"></div></div>
         <button class="btn pri sm to-latest" id="toLatest" hidden>↓ 回到最新</button>
+        <div class="flash-bar"><span class="ico">💡</span><input class="inp" id="flashInp" placeholder="会议闪念：临时想到的问题、想补充的，打字回车就记在这个时间点（Ctrl J）" maxlength="500"><button class="btn sec sm" id="flashGo">记下</button></div>
       </div>
       <aside class="aside">
         <div><div class="h4">发言占比</div><div id="shares"><div class="hint" style="margin-top:8px">有人说完一句话后显示</div></div></div>
@@ -136,7 +139,7 @@
             <div class="vs-src" id="vsSrc"></div>
             <div class="vs-zh" id="vsZh"></div>
           </div>
-          <div class="vs-tools"><label class="hint"><input type="checkbox" id="vfollow" checked> 文字稿跟着视频走</label><span class="grow"></span><button class="btn gh sm" id="vmini">收起视频</button></div>
+          <div class="vs-tools"><button class="tgl" id="vfollow" title="标出正在讲的那句，文字稿自动跟着滚动">跟读</button><span class="grow"></span><button class="btn gh sm" id="vmini">收起视频</button></div>
         </div>
         <div class="vsplit" id="vsplit" hidden title="拖动调整宽度，双击恢复"></div>
         <div class="detail" id="detail"></div>
@@ -236,6 +239,11 @@
           <div class="hint">一行一个：公司名、产品名、专业术语、人名。整理文字稿时会优先识别成这些词。只写真正会出现的词，太多太短的词反而会带偏</div>
           <textarea class="inp" id="hotwords" rows="8" placeholder="王磊&#10;陈思雨&#10;会员续费页"></textarea>
           <div style="margin-top:10px"><button class="btn pri" id="saveHot">保存热词</button></div>
+        </div>
+        <div class="section">
+          <div class="h4">存储空间</div>
+          <div class="hint">收藏的会议单独存放，清理时不会动</div>
+          <div class="card usage-card" id="storeBox"></div>
         </div>
         <div class="section">
           <div class="h4">视频网站账号</div>

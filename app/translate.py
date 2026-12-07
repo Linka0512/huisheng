@@ -61,8 +61,16 @@ def translate(meeting_dir, provider, hotwords="", progress=lambda t: None, on_ba
         ctx = [sents[k]["text"] for k in range(max(0, ids[0] - 2), ids[0])]
         user = (f"原文是{lang}。" + (f"\n上文（只作参考，不用翻译）：{' '.join(ctx)}" if ctx else "")
                 + "\n\n" + "\n".join(f"[{i}] {sents[i]['text']}" for i in ids))
-        data, _ = llm.call(provider, system, [{"role": "user", "content": user}], SCHEMA, max_tokens=16000,
-                           purpose="翻译", meeting=meeting_dir.name)
+        try:
+            data, _ = llm.call(provider, system, [{"role": "user", "content": user}], SCHEMA, max_tokens=32000,
+                               purpose="翻译", meeting=meeting_dir.name)
+        except llm.Truncated:
+            if len(ids) < 2:
+                raise
+            h = len(ids) // 2            # 太长：拆成两半再翻
+            work(ids[:h])
+            work(ids[h:])
+            return
         got = [(int(x["id"]), str(x["zh"]).strip()) for x in data.get("items", [])
                if str(x.get("id", "")).lstrip("-").isdigit() and int(x["id"]) in ids and str(x.get("zh", "")).strip()]
         with lock:

@@ -14,9 +14,10 @@ from mcp.server import MCPServer
 
 from offline_text import join
 
-ROOT = Path(__file__).resolve().parent
-RECORDINGS = ROOT / "recordings"
-NOTES = ROOT / "notes" / "notes.json"
+from config import FAVORITES_DIR, NOTES_DIR, RECORDINGS_DIR  # noqa: E402
+
+RECORDINGS = RECORDINGS_DIR
+NOTES = NOTES_DIR / "notes.json"
 
 mcp = MCPServer(
     "huisheng",
@@ -55,15 +56,14 @@ def _meta(d):
 
 
 def _meetings():
-    if not RECORDINGS.exists():
-        return []
-    return sorted((p for p in RECORDINGS.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+    ds = [p for base in (RECORDINGS, FAVORITES_DIR) if base.exists() for p in base.iterdir() if p.is_dir()]
+    return sorted(ds, key=lambda p: p.name, reverse=True)
 
 
 def _find(meeting_id):
     """按 id 精确找；找不到再按标题模糊找（取最新的一场）。"""
-    d = RECORDINGS / meeting_id
-    if meeting_id and d.is_dir() and d.parent == RECORDINGS:
+    d = FAVORITES_DIR / meeting_id if (FAVORITES_DIR / meeting_id).is_dir() else RECORDINGS / meeting_id
+    if meeting_id and d.is_dir() and d.parent in (RECORDINGS, FAVORITES_DIR) and "/" not in meeting_id and "\\" not in meeting_id:
         return d
     ms = _meetings()
     for d in ms:                                  # 先找标题完全一样的

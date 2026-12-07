@@ -58,6 +58,10 @@ class LLMError(Exception):
     pass
 
 
+class Truncated(LLMError):
+    """输出到了长度上限还没写完（推理型模型的“思考”也算在里面）。"""
+
+
 # ------------------------------------------------------------------ 代理
 def system_proxy():
     """系统代理：环境变量 HTTPS_PROXY / HTTP_PROXY，再看 Windows 系统代理（v2rayN、Clash 等会写这里）。"""
@@ -65,6 +69,11 @@ def system_proxy():
     for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         if os.environ.get(k):
             return os.environ[k]
+    import sys
+    if sys.platform != "win32":
+        import urllib.request        # macOS：这里会读系统设置里的代理
+        px = urllib.request.getproxies()
+        return px.get("https") or px.get("http") or ""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -189,7 +198,7 @@ def _schema_note(schema):
 
 
 # ------------------------------------------------------------------ 用量与计费
-USAGE_FILE = Path(__file__).resolve().parent / "usage.jsonl"
+from config import USAGE_FILE  # noqa: E402
 CACHE_READ_RATIO = {"claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05}     # 其余按输入价的 0.1 估
 _usage_lock = threading.Lock()
 
@@ -310,7 +319,7 @@ def _claude(p, system, messages, schema, max_tokens, cache):
     if msg.stop_reason == "refusal":
         raise LLMError("模型拒绝处理这段内容")
     if msg.stop_reason == "max_tokens":
-        raise LLMError("内容太长，输出被截断了")
+        raise Truncated("模型输出太长被截断了")
     text = "".join(b.text for b in msg.content if b.type == "text")
     us = msg.usage
     u = {"model": msg.model, "input_tokens": us.input_tokens or 0, "output_tokens": us.output_tokens or 0,
@@ -338,22 +347,36 @@ def _openai_usage(r):
     return max(prompt - hit, 0), hit, us.completion_tokens or 0
 
 
+def _create(client, kw, json_mode):
+    """发请求；模型不支持 JSON 模式、或 max_tokens 超过它的上限时，自动降级再试。"""
+    for _ in range(4):
+        try:
+            if json_mode:
+                return client.chat.completions.create(response_format={"type": "json_object"}, **kw)
+            return client.chat.completions.create(**kw)
+        except openai.BadRequestError as e:
+            msg = str(e).lower()
+            if "max_tokens" in msg or "max_completion" in msg or "maximum" in msg and "token" in msg:
+                if kw["max_tokens"] <= 4096:
+                    raise
+                kw["max_tokens"] = 8192 if kw["max_tokens"] > 8192 else 4096
+            elif json_mode:
+                json_mode = False
+            else:
+                raise
+    return client.chat.completions.create(**kw)
+
+
 def _openai(p, system, messages, schema, max_tokens):
     client = _openai_client(p)
     # system 保持一字不差（才能命中前缀缓存）；JSON 要求放在最后一条用户消息里
     msgs = [{"role": "system", "content": system}] + [dict(m) for m in messages]
     if schema:
         msgs[-1]["content"] += _schema_note(schema)
-    kw = dict(model=p["model"], messages=msgs, max_tokens=min(max_tokens, 16000))
+    kw = dict(model=p["model"], messages=msgs, max_tokens=max_tokens)
     u = {"model": p["model"], "input_tokens": 0, "output_tokens": 0, "cache_read": 0, "cache_write": 0}
     for attempt in range(2):
-        if schema:
-            try:
-                r = client.chat.completions.create(response_format={"type": "json_object"}, **kw)
-            except openai.BadRequestError:
-                r = client.chat.completions.create(**kw)        # 不支持 JSON 模式的模型：靠提示约束
-        else:
-            r = client.chat.completions.create(**kw)
+        r = _create(client, kw, schema)
         tin, hit, tout = _openai_usage(r)
         u["input_tokens"] += tin
         u["cache_read"] += hit
@@ -361,7 +384,7 @@ def _openai(p, system, messages, schema, max_tokens):
         u["model"] = r.model or p["model"]
         choice = r.choices[0]
         if choice.finish_reason == "length":
-            raise LLMError("内容太长，输出被截断了")
+            raise Truncated("模型输出太长被截断了")
         if not schema:
             return (choice.message.content or "").strip(), u
         try:

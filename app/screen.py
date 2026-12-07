@@ -6,16 +6,22 @@
 import ctypes
 import re
 import subprocess
+import sys
 import threading
 import time
-from ctypes import wintypes
+
+SUPPORTED = sys.platform == "win32"
+if SUPPORTED:
+    from ctypes import wintypes
 from pathlib import Path
 
 FPS = 15
 
 
 def monitors():
-    """所有显示器（物理像素坐标）。primary 是主显示器。"""
+    """所有显示器（物理像素坐标）。primary 是主显示器。macOS 版暂不支持录屏，返回空列表。"""
+    if not SUPPORTED:
+        return []
     u = ctypes.windll.user32
     old = u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))      # 只影响这个线程：拿到真实像素
     out = []

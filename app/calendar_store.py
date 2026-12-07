@@ -5,7 +5,7 @@ import threading
 import uuid
 from pathlib import Path
 
-FILE = Path(__file__).resolve().parent / "calendar.json"
+from config import CALENDAR_FILE as FILE  # noqa: E402
 _lock = threading.RLock()
 MODES = ("offline", "online", "screen")
 FIELDS = {"title": str, "start": str, "end": str, "num_speakers": int, "language": str, "mode": str,

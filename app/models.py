@@ -189,7 +189,10 @@ def load_audio(path) -> np.ndarray:
     head = open(path, "rb").read(16)
     if b"#!SILK" in head:                       # 微信 / QQ 的 silk 语音
         import tempfile
-        import pilk
+        try:
+            import pilk
+        except ImportError:
+            raise RuntimeError("这个版本还不能导入微信 / QQ 的语音文件（silk 格式）") from None
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "in.silk"
             data = open(path, "rb").read()

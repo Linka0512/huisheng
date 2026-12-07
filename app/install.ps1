@@ -1,8 +1,9 @@
 ﻿# 会声 一键安装 / 更新：装 uv → Python 3.11 → 依赖（自动选显卡版或 CPU 版）→ ffmpeg
-# 识别模型不在这里下载，第一次启动时自动下载到 models 文件夹。
+# 识别模型不在这里下载，第一次启动时自动下载到 data\models 文件夹。
 # 用退出码判断成败；PowerShell 5.1 会把原生程序的 stderr 当成错误，所以不能用 Stop
 $ErrorActionPreference = "Continue"
-Set-Location -LiteralPath $PSScriptRoot
+# 本脚本在 app 文件夹里；环境（.venv）装在上一层，也就是会声的根目录
+Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 function Say($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
@@ -64,10 +65,10 @@ if ($have -ne $want) {
 
 # 4. 其余依赖
 Say "安装其余依赖"
-& $uv pip install --python $py -r requirements.txt --index-url $PipMirror
+& $uv pip install --python $py -r appequirements.txt --index-url $PipMirror
 if ($LASTEXITCODE -ne 0) {
     Say "镜像失败，改用官方源"
-    & $uv pip install --python $py -r requirements.txt --index-url $PipOfficial
+    & $uv pip install --python $py -r appequirements.txt --index-url $PipOfficial
     if ($LASTEXITCODE -ne 0) { Fail "依赖安装失败，请检查网络后重新运行 安装.bat" }
 }
 

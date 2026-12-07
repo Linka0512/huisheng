@@ -1,21 +1,59 @@
 name: release
+# 推 v* 标签：先在 GitHub 的 Apple 芯片 Mac 上完整装一遍、跑一遍识别，通过后发布 Windows 版和 macOS 版
+# 也可以在 Actions 页面手动运行（只测试，不发布）
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
+  macos-test:
+    runs-on: macos-14          # Apple 芯片（arm64）
+    timeout-minutes: 90
+    env:
+      HUISHENG_DATA: ${{ github.workspace }}/ci-data
+    steps:
+      - uses: actions/checkout@v4
+      - name: 识别模型缓存
+        uses: actions/cache@v4
+        with:
+          path: ci-data/models
+          key: funasr-models-v1
+      - name: 安装（和用户双击 安装.command 一样）
+        run: /bin/bash app/install.sh
+      - name: 自检
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/python -c "import platform,torch;print(platform.machine(), torch.__version__)"
+          ffmpeg -version | head -1
+          .venv/bin/python .github/scripts/mac_smoke.py
+
   release:
+    needs: macos-test
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: 打包
         run: |
           V="${GITHUB_REF_NAME}"
-          git archive --format=zip --prefix="huisheng-$V/" -o "huisheng-$V.zip" HEAD
+          git archive --format=tar --prefix="huisheng-$V/" -o src.tar HEAD
+          mkdir pkg && tar -xf src.tar -C pkg && cd pkg
+          # Windows 包不带 Mac 脚本，Mac 包不带 Windows 脚本
+          mkdir -p w/"huisheng-$V" m/"huisheng-$V"
+          cp -a "huisheng-$V"/. w/"huisheng-$V"/ && rm -f w/"huisheng-$V"/*.command w/"huisheng-$V"/app/install.sh
+          cp -a "huisheng-$V"/. m/"huisheng-$V"/ && rm -f m/"huisheng-$V"/*.bat m/"huisheng-$V"/app/install.ps1
+          chmod +x m/"huisheng-$V"/*.command m/"huisheng-$V"/app/install.sh
+          (cd w && zip -qrX "../../huisheng-$V-windows.zip" "huisheng-$V")
+          (cd m && zip -qrX -y "../../huisheng-$V-macos-arm64.zip" "huisheng-$V")
+          cd ..
           awk -v v="## $V" 'index($0,"## ")==1{p=(index($0,v)==1);next} p' CHANGELOG.md > notes.md
-          printf '\n---\n**安装**：下载 `huisheng-%s.zip`，解压到一个不含中文和空格的文件夹，双击 `安装.bat`，装完双击 `启动.bat`。\n**更新**：解压新版本，把里面的文件全部复制到原来的文件夹覆盖，再双击一次 `安装.bat`。录音、声纹、设置都会保留。\n' "$V" >> notes.md
+          sed "s/{V}/$V/g" .github/release-notes.md >> notes.md
+          ls -la *.zip
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "huisheng-$GITHUB_REF_NAME.zip" --title "会声 $GITHUB_REF_NAME" --notes-file notes.md
+        run: |
+          V="${GITHUB_REF_NAME}"
+          gh release create "$V" "huisheng-$V-windows.zip" "huisheng-$V-macos-arm64.zip" --title "会声 $V" --notes-file notes.md

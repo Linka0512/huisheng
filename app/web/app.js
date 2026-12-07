@@ -117,6 +117,7 @@ function handle(m) {
     case "state": {
       const was = !!S.state.recording;
       S.state = m.state;
+      const scrCard = $('[data-new="screen"]'); if (scrCard) scrCard.hidden = m.state.platform === "darwin";   // macOS 版暂不支持录屏
       const r = m.state.recording;
       if (r && S.live.id !== r.id) {
         S.live = {id: r.id, finals: r.finals || [], partial: r.partial, levels: [], order: [], t: r.elapsed,
@@ -163,7 +164,7 @@ function handle(m) {
     case "mark":
       if (m.id !== S.live.id) break;
       (S.live.marks ||= []).push(m.mark); appendMark(m.mark);
-      toast(`已标记重点 ${clock(m.mark.end)}`);
+      toast(m.mark.kind === "闪念" ? "记下了，整理纪要时会一起考虑" : `已标记重点 ${clock(m.mark.end)}`);
       break;
     case "jobs":
       S.state.jobs = m.jobs; renderStatus(); renderQueue();
@@ -214,8 +215,33 @@ function handle(m) {
   }
 }
 
+/* ---------------- 会议闪念 ---------------- */
+async function sendFlash() {
+  const inp = $("#flashInp"), text = inp.value.trim();
+  if (!text) { inp.focus(); return; }
+  inp.value = "";
+  try { await api("/api/record/flash", {method: "POST", body: {text}}); } catch { inp.value = text; }
+  inp.focus();
+}
+$("#flashInp").onkeydown = e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); sendFlash(); } };
+$("#flashGo").onclick = sendFlash;
+$("#hiLive").onclick = () => { S.hi = !S.hi; localStorage.setItem("hi", S.hi ? "1" : "0"); $("#hiLive").setAttribute("aria-pressed", S.hi); renderFeed(); };
+$("#hiLive").setAttribute("aria-pressed", S.hi);
+
 /* ---------------- 新建 ---------------- */
-let newKind = "meeting", pendingEvent = null;
+let newKind = "meeting", pendingEvent = null, scrRegion = null;
+function renderRegion() {
+  $("#regInfo").textContent = scrRegion ? `只录框出来的区域：${scrRegion.w} × ${scrRegion.h}` : "录整块屏幕";
+  $("#regClear").hidden = !scrRegion;
+  $("#regPick").textContent = scrRegion ? "重新框选" : "框选区域…";
+}
+$("#regPick").onclick = async () => {
+  const scr = +($("#fScreen [aria-pressed=true]")?.dataset.s || 0);
+  toast("在那块屏幕上拖出要录的区域，松开就好；Esc 取消");
+  const r = await api("/api/screens/pick", {method: "POST", body: {screen: scr}});
+  if (r.region) { scrRegion = r.region; renderRegion(); }
+};
+$("#regClear").onclick = () => { scrRegion = null; renderRegion(); };
 function showHub() {
   $("#hub").hidden = false; $("#recForm").hidden = true; pendingEvent = null;
   $("#idleTitle").textContent = "要记录什么？";
@@ -233,7 +259,8 @@ async function showForm(kind, ev = null) {
     const ms = await api("/api/screens").catch(() => []);
     const saved = +(localStorage.getItem("screen") || 0);
     $("#fScreen").innerHTML = ms.map(m => `<button data-s="${m.index}" aria-pressed="${m.index === (ms.some(x => x.index === saved) ? saved : 0)}">${esc(m.name)}</button>`).join("");
-    $$("#fScreen [data-s]").forEach(b => b.onclick = () => { localStorage.setItem("screen", b.dataset.s); $$("#fScreen [data-s]").forEach(x => x.setAttribute("aria-pressed", x === b)); });
+    $$("#fScreen [data-s]").forEach(b => b.onclick = () => { localStorage.setItem("screen", b.dataset.s); $$("#fScreen [data-s]").forEach(x => x.setAttribute("aria-pressed", x === b)); scrRegion = null; renderRegion(); });
+    scrRegion = null; renderRegion();
   } else setMode(ev?.mode === "online" ? "online" : ev?.mode === "offline" ? "offline" : mode);
   if (ev) {
     $("#fTitle").value = ev.title; $("#fNum").value = ev.num_speakers || "";
@@ -268,7 +295,10 @@ let mode = localStorage.getItem("mode") || "offline";
 function setMode(m) {
   mode = m; localStorage.setItem("mode", m);
   $$("#fMode button").forEach(b => b.setAttribute("aria-pressed", b.dataset.mode === m));
-  $("#modeHint").textContent = m === "online" ? "同时录你的麦克风和对方从电脑里传出的声音，记得戴耳机" : "把电脑放在桌子中间，离每个人差不多远";
+  const noLoop = S.state?.platform === "darwin" && !(S.devices?.loops || []).length;
+  $("#modeHint").textContent = m !== "online" ? "把电脑放在桌子中间，离每个人差不多远"
+    : noLoop ? "Mac 要录对方的声音，需要先装免费的虚拟声卡 BlackHole，并在“音频 MIDI 设置”里把它和扬声器建成多输出设备；没装时只录你的麦克风"
+    : "同时录你的麦克风和对方从电脑里传出的声音，记得戴耳机";
   $("#sysField").hidden = m !== "online";
 }
 $$("#fMode button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
@@ -303,7 +333,7 @@ async function startRecording() {
   const scr = newKind === "screen" ? +($("#fScreen [aria-pressed=true]")?.dataset.s || 0) : null;
   if (newKind === "screen") toast("正在启动录屏…");
   await api("/api/record/start", {method: "POST", body: {
-    screen: scr, event_id: pendingEvent?.id || null,
+    screen: scr, region: newKind === "screen" ? scrRegion : null, event_id: pendingEvent?.id || null,
     title: $("#fTitle").value.trim() || `${dayLabel(new Date())} ${hm(new Date())} 的会议`,
     mic: micSel.value === "" ? null : +micSel.value,
     sys: (mode === "online" || newKind === "screen") && sysSel.value !== "" ? +sysSel.value : null,
@@ -351,14 +381,15 @@ function lineRow(spk, start, text, partial = false, zh = "", idx = null) {
   d.className = "trow" + (partial ? " partial" : "");
   if (idx != null) d.dataset.i = idx;
   d.innerHTML = `${avatar(spk, i)}<div><div class="hd"><span class="nm">${esc(spk || "正在识别")}</span><span class="tm">${clock(start)}</span></div><p></p><p class="zh" hidden></p></div>`;
-  d.querySelector("p").textContent = text;
+  d.querySelector("p").innerHTML = partial ? esc(text) : hiKey(text);
   if (zh) { d.querySelector(".zh").textContent = zh; d.querySelector(".zh").hidden = false; }
   return d;
 }
 function markRow(m) {
   const d = document.createElement("div");
-  d.className = "mark-line";
-  d.innerHTML = `★ 标记了重点 <span class="mono">${clock(m.end)}</span>`;
+  d.className = "mark-line" + (m.kind === "闪念" ? " flash" : "");
+  d.innerHTML = m.kind === "闪念" ? `<span class="ico">💡</span><span class="mono">${clock(m.start)}</span> ${esc(m.text)}`
+    : `★ 标记了重点 <span class="mono">${clock(m.end)}</span>`;
   return d;
 }
 function nearBottom() { const w = $("#feedWrap"); return w.scrollHeight - w.scrollTop - w.clientHeight < 80; }
@@ -514,7 +545,7 @@ function renderMeetings() {
   const rest = S.meetings.filter(m => !(m.status === "done" && m.needs));
   const row = m => `<button class="mrow ${m.status === "done" && !m.needs ? "quiet" : ""}" data-id="${esc(m.id)}" ${m.id === S.selected ? 'aria-current="true"' : ""}>
       <span class="pd ${rowDot(m)}"></span>
-      <span style="min-width:0"><span class="t">${m.screen ? `<i class="ico-scr" title="录了屏幕"></i>` : ""}${esc(m.title)}</span><span class="s">${hm(m.created)} · ${m.status === "recording" ? "录音中" : durText(m.duration)}${m.category ? ` · ${esc(m.category)}` : ""}${m.site ? ` · ${SITE_NAME[m.site] || "视频"}` : ""}</span>${
+      <span style="min-width:0"><span class="t">${m.favorite ? `<i class="ico-fav" title="已收藏">★</i>` : ""}${m.screen ? `<i class="ico-scr" title="录了屏幕"></i>` : ""}${esc(m.title)}</span><span class="s">${hm(m.created)} · ${m.status === "recording" ? "录音中" : durText(m.duration)}${m.category ? ` · ${esc(m.category)}` : ""}${m.site ? ` · ${SITE_NAME[m.site] || "视频"}` : ""}</span>${
         (m.tags || []).length ? `<span class="rtags">${m.tags.slice(0, 3).map(t => `<i>${esc(t)}</i>`).join("")}</span>` : ""}</span>${rowLabel(m)}</button>`;
   let html = "";
   if (need.length) html += `<div class="grp">等你起名字</div>` + need.map(row).join("") + `<div class="mdiv"></div>`;
@@ -550,7 +581,7 @@ function renderDetail() {
       (d.tags || []).map(t => `<span class="tag" data-tag="${esc(t)}" title="点一下找带这个标签的会议">${esc(t)}<button data-untag="${esc(t)}" title="去掉这个标签">×</button></span>`).join("")}
       <button class="tag add" id="addTag">＋ 标签</button>${d.title_before ? `<span class="ai-name">名字是 AI 按内容起的<button id="titleBack" title="${esc(d.title_before)}">改回原名</button></span>` : ""}</div>` : "";
   let html = `<div class="dhead"><div class="ttl"><h1 id="dTitle" title="点击改名">${esc(d.title)}</h1><div class="meta">${meta}</div></div>
-    ${S.listHide ? `<button class="btn gh" id="listShow" title="显示列表">☰ 列表</button>` : ""}${d.video && S.vhide ? `<button class="btn sec" id="vshow">显示视频</button>` : ""}${done && d.minutes ? `<button class="btn sec" id="exportBtn">导出${d.kind === "video" ? "笔记" : "纪要"} ▾</button>` : ""}${d.video_url ? `<button class="btn gh" id="openSrc">原视频</button>` : ""}
+    ${done ? `<button class="btn ${d.favorite ? "sec fav-on" : "gh"}" id="favBtn" title="${d.favorite ? "已收藏：单独存放，清理旧录音时不会动" : "收藏：单独存放，清理旧录音时不会动"}">${d.favorite ? "★ 已收藏" : "☆ 收藏"}</button>` : ""}${S.listHide ? `<button class="btn gh" id="listShow" title="显示列表">☰ 列表</button>` : ""}${d.video && S.vhide ? `<button class="btn sec" id="vshow">显示视频</button>` : ""}${done && d.minutes ? `<button class="btn sec" id="exportBtn">导出${d.kind === "video" ? "笔记" : "纪要"} ▾</button>` : ""}${d.video_url ? `<button class="btn gh" id="openSrc">原视频</button>` : ""}
     ${done ? `<button class="btn sec" data-open="md">打开 Markdown</button><button class="btn sec" data-open="docx">打开 Word</button><button class="btn gh" id="copyAll">复制全文</button>` : ""}
     <button class="btn gh" data-open="folder">文件夹</button>${busy ? "" : `<button class="btn gh" id="delMeeting">删除</button>`}</div>${info}`;
 
@@ -606,9 +637,31 @@ function markOf(d, p) {
   return (d.marks || []).find(m => m.start < p.end - 0.05 && m.end > p.start + 0.05 && m.status === "on") ||
          (d.marks || []).find(m => m.start < p.end - 0.05 && m.end > p.start + 0.05);
 }
+S.hi = localStorage.getItem("hi") !== "0";
+S.follow = localStorage.getItem("follow") !== "0";
+S.hotwords = [];
+const KW_WORDS = "决定|确定|定了|定下来|结论|截止|之前完成|负责|必须|一定要|务必|重点|关键|风险|问题是|下一步|待办|跟进|预算|报价|合同|上线|交付|延期|目标|deadline|KPI";
+const KW_TIME = "下{0,2}(?:周|星期|礼拜)[一二三四五六日天]|(?:这|本|下|上)(?:周|个月|月|季度)|月底|月初|年底|季度末|明天|后天|今天|今晚|[一二三四五六七八九十\\d]{1,3}月(?:[一二三四五六七八九十\\d]{1,3}[号日])?|\\d{1,2}[:：]\\d{2}";
+const KW_NUM = "\\d+(?:[.,]\\d+)?\\s*(?:%|％|万|亿|千|百|元|块|美元|美金|个|人|天|周|月|年|号|点|小时|分钟|倍|台|套|家|次|w|k|K|M)?";
+let kwRe = null;
+function buildKw() {
+  const hot = S.hotwords.filter(w => w.length >= 2).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  kwRe = new RegExp(`(${[KW_TIME, KW_WORDS, ...hot, KW_NUM].join("|")})`, "g");
+}
+api("/api/hotwords").then(h => { S.hotwords = h.words || []; buildKw(); }).catch(buildKw);
+buildKw();
+function hiKey(text) {           // 数字、时间、人名术语（热词）、“决定 / 截止 / 负责”这类词加亮
+  if (!S.hi || !text) return esc(text);
+  let out = "", last = 0;
+  text.replace(kwRe, (m, _g, i) => {
+    if (!m.trim() || /^\d$/.test(m)) return m;          // 单个数字不算
+    out += esc(text.slice(last, i)) + `<b class="kw">${esc(m)}</b>`; last = i + m.length; return m;
+  });
+  return out + esc(text.slice(last));
+}
 function hl(text) {
   const q = $("#search").value.trim();
-  if (!q) return esc(text);
+  if (!q) return hiKey(text);
   return esc(text).split(esc(q)).join(`<mark>${esc(q)}</mark>`);
 }
 function fmtTok(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : n.toLocaleString(); }
@@ -638,16 +691,19 @@ function minutesBody(d) {
           <div class="acts"><button class="btn pri" data-go-settings>去设置</button></div></div>`;
     return html;
   }
+  if (S.minEdit?.id === d.id) return html + minutesEditor(d);
   const x = m.data, t = s => `<span class="mono" data-t="${s}" title="播放">${clock(s)}</span>`;
-  const sec = (title, items, row) => items.length ? `<div class="sec"><h3>${title}</h3>${items.map(row).join("")}</div>` : "";
-  html += `<div class="mins"><div class="sum">${esc(x.summary)}</div>` +
+  const sorted = items => [...items].sort((a, b) => (b.important ? 1 : 0) - (a.important ? 1 : 0));
+  const sec = (title, items, row) => items.length ? `<div class="sec"><h3>${title}<em>${items.length}</em></h3>${sorted(items).map(i => row(i).replace('<div class="mi">', `<div class="mi${i.important ? " imp" : ""}">`)).join("")}</div>` : "";
+  html += `<div class="mins">${x.headline ? `<div class="headline">${esc(x.headline)}</div>` : ""}<div class="sum">${boldMd(x.summary)}</div>` +
+    (x.diagram ? `<div class="sec"><h3>结构图<em>${x.diagram.branches.some(b => b.kind === "chain") ? "并列的分支是导图，箭头是逻辑链路" : "导图"}</em></h3>${diagramHtml(x.diagram)}</div>` : "") +
     sec("要点", x.key_points || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("金句", x.quotes || [], i => `<div class="mi">${t(i.start_sec)}<p class="quote">“${esc(i.text)}”</p></div>`) +
-    sec("议题", x.topics || [], i => `<div class="mi">${t(i.start_sec)}<p><b>${esc(i.title)}</b>　${esc(i.summary)}</p></div>`) +
-    sec("决定", x.decisions || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("待办", x.todos || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.task)}${i.owner ? `<span class="st mine who">${esc(i.owner)}</span>` : ""}${i.due ? `<span class="st need who">${esc(i.due)}</span>` : ""}</p></div>`) +
+    sec("决定", x.decisions || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("待解决的问题", x.issues || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
-    `<div class="mins-foot"><button class="btn sec sm" id="exportBtn2">导出纪要 ▾</button><span class="src-note">由 ${esc(m.provider ? m.provider + " · " : "")}${esc(MODEL_NAME[m.model] || m.model)} 生成 · ${usageLine(m.usage, m.cost ?? m.cost_usd, m.currency || "$")} · ${esc(m.created.replace("T", " ").slice(0, 16))}${
+    sec("议题", x.topics || [], i => `<div class="mi">${t(i.start_sec)}<p><b>${esc(i.title)}</b>　${esc(i.summary)}</p></div>`) +
+    `<div class="mins-foot"><button class="btn sec sm" id="exportBtn2">导出纪要 ▾</button><button class="btn gh sm" id="minEdit">编辑</button><span class="src-note">由 ${esc(m.provider ? m.provider + " · " : "")}${esc(MODEL_NAME[m.model] || m.model)} 生成 · ${usageLine(m.usage, m.cost ?? m.cost_usd, m.currency || "$")} · ${esc(m.created.replace("T", " ").slice(0, 16))}${
       d.usage ? `<br>这场会议的 AI 用量合计：${d.usage.calls} 次调用 · ${costText(d.usage.cost) || fmtTok(d.usage.input + d.usage.cache_read + d.usage.cache_write + d.usage.output) + " tokens"}` : ""}</span>
       ${hasKey ? `<button class="btn gh sm" data-gen>重新生成</button>` : ""}</div></div>`;
   return html;
@@ -687,16 +743,62 @@ async function sendChat(id, q) {
     if (S.detail?.id === id && S.tab === "chat") { renderDetail(); $("#detail").scrollTop = $("#detail").scrollHeight; $("#chatInp")?.focus(); }
   }
 }
+function boldMd(t) { return esc(t || "").replace(/\*\*(.+?)\*\*/g, "<mark>$1</mark>"); }
+function diagramHtml(dg) {
+  return `<div class="dg"><div class="root">${esc(dg.root)}</div><div class="brs">${dg.branches.map(b => `<div class="br ${b.kind}"><div class="bl">${esc(b.label)}</div>${
+    b.kind === "chain" ? `<div class="chain">${b.items.map(i => `<span>${esc(i)}</span>`).join("<i>→</i>")}</div>`
+      : `<div class="leaves">${b.items.map(i => `<span>${esc(i)}</span>`).join("")}</div>`}</div>`).join("")}</div></div>`;
+}
+const MIN_SECS = [["decisions", "决定", "text"], ["todos", "待办", "task"], ["issues", "待解决的问题", "text"], ["key_points", "要点", "text"], ["quotes", "金句", "text"]];
+function minutesEditor(d) {
+  const x = S.minEdit.data, isV = d.kind === "video";
+  const secs = MIN_SECS.filter(([k]) => isV ? ["key_points", "quotes"].includes(k) : !["key_points", "quotes"].includes(k));
+  return `<div class="mins med">
+    <label class="field"><span>一句话结论</span><input class="inp" data-f="headline" value="${esc(x.headline || "")}"></label>
+    <label class="field"><span>摘要（用 **两个星号** 包住的词会加亮）</span><textarea class="inp" rows="6" data-f="summary">${esc(x.summary || "")}</textarea></label>
+    ${secs.map(([k, name, f]) => `<div class="sec"><h3>${name}</h3>${(x[k] || []).map((it, i) => `<div class="med-row" data-k="${k}" data-i="${i}">
+        <button class="imp-t ${it.important ? "on" : ""}" data-imp title="标为最关键">★</button>
+        <textarea class="inp" rows="1" data-v="${f}">${esc(it[f] || "")}</textarea>
+        ${k === "todos" ? `<input class="inp" data-v="owner" placeholder="负责人" value="${esc(it.owner || "")}"><input class="inp" data-v="due" placeholder="截止" value="${esc(it.due || "")}">` : ""}
+        <button class="btn gh sm" data-del title="删除这条">×</button></div>`).join("")}
+      <button class="btn gh sm" data-add="${k}">＋ 加一条</button></div>`).join("")}
+    <div class="mins-foot"><button class="btn pri" id="medSave">保存</button><button class="btn gh" id="medCancel">取消</button>
+      <span class="src-note">保存后导出的 Markdown、Word、长图都会用改过的内容；重新生成纪要会覆盖这些修改</span></div></div>`;
+}
+function bindMinutesEditor(d) {
+  const x = S.minEdit.data;
+  const fit = el => { el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; };
+  $$(".med textarea").forEach(fit);
+  $$(".med [data-f]").forEach(el => el.oninput = () => { x[el.dataset.f] = el.value; if (el.tagName === "TEXTAREA") fit(el); });
+  $$(".med-row").forEach(row => {
+    const it = x[row.dataset.k][+row.dataset.i];
+    row.querySelectorAll("[data-v]").forEach(el => el.oninput = () => { it[el.dataset.v] = el.value; if (el.tagName === "TEXTAREA") fit(el); });
+    row.querySelector("[data-imp]").onclick = e => { it.important = !it.important; e.currentTarget.classList.toggle("on", it.important); };
+    row.querySelector("[data-del]").onclick = () => { x[row.dataset.k].splice(+row.dataset.i, 1); renderDetail(); };
+  });
+  $$(".med [data-add]").forEach(b => b.onclick = () => {
+    const k = b.dataset.add, f = MIN_SECS.find(s => s[0] === k)[2];
+    (x[k] ||= []).push({[f]: "", start_sec: 0, important: false, ...(k === "todos" ? {owner: "", due: ""} : {})});
+    renderDetail(); $$(`.med-row[data-k="${k}"] textarea`).at(-1)?.focus();
+  });
+  $("#medCancel").onclick = () => { S.minEdit = null; renderDetail(); };
+  $("#medSave").onclick = async () => {
+    MIN_SECS.forEach(([k, , f]) => { if (x[k]) x[k] = x[k].filter(it => (it[f] || "").trim()); });
+    S.detail = await api(`/api/meetings/${encodeURIComponent(d.id)}/minutes`, {method: "PUT", body: {data: x}});
+    S.minEdit = null; renderDetail(); toast("纪要已保存");
+  };
+}
 function tabBody(d) {
   if (S.tab === "minutes") return minutesBody(d);
   if (S.tab === "chat") return chatBody(d);
   if (S.tab === "marks") {
     const ms = d.marks || [];
-    if (!ms.length) return `<div class="card state-card"><h3>还没有重点</h3><p>录音时按 Ctrl M 标记；或在文字稿里点段落右边的 ☆。</p></div>`;
+    const add = `<div class="flash-add"><input class="inp" id="flashAdd" placeholder="补一条闪念：想到的问题、要补充的…（记在${playing != null || !vplayer.paused ? "现在播放的位置" : "会议结尾"}）"><button class="btn sec sm" id="flashAddGo">记下</button></div>`;
+    if (!ms.length) return add + `<div class="card state-card"><h3>还没有重点</h3><p>录音时按 Ctrl M 标记、在下方输入框记闪念；或在文字稿里点段落右边的 ☆。</p></div>`;
     const sug = ms.filter(m => m.status !== "on").length;
-    return (sug ? `<div class="tip">琥珀色是我按“决定 / 待办 / 问题”这类说法挑出来的，可能不准：有用就采纳，没用就忽略。</div>` : "") +
+    return add + (sug ? `<div class="tip">琥珀色是我按“决定 / 待办 / 问题”这类说法挑出来的，可能不准：有用就采纳，没用就忽略。</div>` : "") +
       ms.map(m => `<div class="krow" data-id="${m.id}"><span class="mono" data-play title="播放">${clock(m.start)}</span>
-        <span>${m.status === "on" ? `<span class="st mine">${m.kind === "手动" ? "我标的" : m.kind}</span>` : `<span class="st need">建议 · ${esc(m.kind)}</span>`}</span>
+        <span>${m.status === "on" ? `<span class="st ${m.kind === "闪念" ? "flash" : "mine"}">${m.kind === "手动" ? "我标的" : m.kind === "闪念" ? "💡 闪念" : m.kind}</span>` : `<span class="st need">建议 · ${esc(m.kind)}</span>`}</span>
         <p>${esc(m.text)}</p>
         <span class="acts">${m.status === "on" ? `<button class="btn gh sm" data-k="remove">取消</button>` :
           `<button class="btn pri sm" data-k="accept">采纳</button><button class="btn gh sm" data-k="dismiss">忽略</button>`}</span></div>`).join("");
@@ -735,14 +837,20 @@ function tabBody(d) {
   else if (d.ai?.status === "running") html += `<div class="pr-bar"><span class="pd run"></span><span>${esc(d.ai.stage || "AI 处理中")}…</span></div>`;
   const chs = d.chapters || [];
   let ci = 0;
+  html += `<div class="rd-bar"><button class="tgl" id="followBtn" aria-pressed="${S.follow}" title="播放时标出正在讲的那句，并自动滚动">跟读</button>
+    <button class="tgl" id="hiBtn" aria-pressed="${S.hi}" title="加亮数字、时间、人名术语和“决定、截止、负责”这类词">重点词</button>
+    <span class="hint">${d.video ? "点任意一段，视频跳过去" : "点任意一段播放"}${S.follow ? "；正在讲的那句会标出来" : ""}</span></div>`;
+  const subsOf = p => (d.subs || []).map((x, i) => [i, x]).filter(([, x]) => x[0] >= p.start - 0.01 && x[1] <= p.end + 0.01);
+  const spans = (list, f) => list.map(([i, x]) => `<span class="s" data-si="${i}">${f(x)}</span>`).join("");
   html += `<div class="read">${d.paragraphs.map((p, k) => {
     let head = "";
     while (ci < chs.length && chs[ci].start <= p.start + 1) { head += `<div class="chap-head" data-t="${chs[ci].start}"><span class="mono">${clock(chs[ci].start)}</span>${esc(chs[ci].label)}</div>`; ci++; }
     const person = d.people[p.p], mk = markOf(d, p), on = mk && mk.status === "on";
     const shown = S.showOrig ? p.orig : p.text;
-    const zh = hasZh && S.trView !== "src" && p.zh ? `<p class="zh">${hl(p.zh)}</p>` : "";
+    const ss = S.follow && !S.showOrig ? subsOf(p) : [];
+    const zh = hasZh && S.trView !== "src" && p.zh ? `<p class="zh">${ss.length ? spans(ss, x => hl(x[3] || "")) : hl(p.zh)}</p>` : "";
     const src = hasZh && S.trView === "zh" && p.zh ? "" : null;
-    return head + `<div class="trow ${on ? "keyp" : mk ? "sugp" : ""} ${p.fixed && !S.showOrig ? "fixed" : ""}" tabindex="0" data-k="${k}">${avatar(person.label, p.p)}<div><div class="hd"><span class="nm">${esc(person.label)}</span><span class="tm">${clock(p.start)}</span></div>${src === "" ? "" : `<p title="${p.fixed ? `识别原文：${esc(p.orig)}` : "双击修改文字"}">${hl(shown)}</p>`}${zh}</div>
+    return head + `<div class="trow ${on ? "keyp" : mk ? "sugp" : ""} ${p.fixed && !S.showOrig ? "fixed" : ""}" tabindex="0" data-k="${k}">${avatar(person.label, p.p)}<div><div class="hd"><span class="nm">${esc(person.label)}</span><span class="tm">${clock(p.start)}</span></div>${src === "" ? "" : `<p title="${p.fixed ? `识别原文：${esc(p.orig)}` : "双击修改文字"}">${ss.length ? spans(ss, x => hl(x[2]) + (/[a-z0-9.,?!]$/i.test(x[2]) ? " " : "")) : hl(shown)}</p>`}${zh}</div>
       <button class="star ${on ? "on" : ""}" data-star="${k}" title="${on ? "取消重点" : "标为重点"}">${on ? "★" : "☆"}</button></div>`;
   }).join("")}</div>`;
   return html;
@@ -772,6 +880,10 @@ function bindDetail() {
   $("#exportBtn") && ($("#exportBtn").onclick = e => openExport(e.currentTarget, id));
   $("#openSrc") && ($("#openSrc").onclick = () => window.open(d.video_url, "_blank"));
   $("#listShow") && ($("#listShow").onclick = () => setListHide(false));
+  $("#favBtn") && ($("#favBtn").onclick = async () => {
+    S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/favorite`, {method: "POST", body: {on: !d.favorite}});
+    toast(S.detail.favorite ? "已收藏，单独存放在 data\\favorites，清理时不会动" : "已取消收藏"); renderDetail(); loadMeetings();
+  });
   $("#vshow") && ($("#vshow").onclick = () => { S.vhide = false; localStorage.removeItem("vhide"); syncVideo(); renderDetail(); });
   const t = $("#dTitle");
   t.onclick = () => {
@@ -840,6 +952,8 @@ function bindDetail() {
     S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/marks`, {method: "POST", body});
     renderDetail();
   };
+  $("#followBtn") && ($("#followBtn").onclick = () => { S.follow = !S.follow; localStorage.setItem("follow", S.follow ? "1" : "0"); syncFollowBtn(); renderDetail(); });
+  $("#hiBtn") && ($("#hiBtn").onclick = () => { S.hi = !S.hi; localStorage.setItem("hi", S.hi ? "1" : "0"); renderDetail(); });
   $$("#trSeg [data-tr]").forEach(b => b.onclick = () => { S.trView = b.dataset.tr; localStorage.setItem("trView", S.trView); renderDetail(); });
   $$("[data-translate]").forEach(b => b.onclick = async () => {
     await api(`/api/meetings/${encodeURIComponent(id)}/translate`, {method: "POST"});
@@ -860,6 +974,8 @@ function bindDetail() {
   });
   $$("[data-go-settings]").forEach(b => b.onclick = () => go("settings"));
   $("#exportBtn2") && ($("#exportBtn2").onclick = e => openExport(e.currentTarget, id));
+  $("#minEdit") && ($("#minEdit").onclick = () => { S.minEdit = {id, data: JSON.parse(JSON.stringify(d.minutes.data))}; renderDetail(); });
+  if ($(".med")) bindMinutesEditor(d);
   $$(".mins [data-t]").forEach(b => b.onclick = () => {
     const at = +b.dataset.t, k = d.paragraphs.findIndex(p => at < p.end);
     play(at, at + 30, k);
@@ -870,6 +986,15 @@ function bindDetail() {
     play(m.start, Math.max(m.end, m.start + 15), k);
     $(`.read .trow[data-k="${k}"]`)?.scrollIntoView({block: "center", behavior: "smooth"});
   });
+  if ($("#flashAdd")) {
+    const go3 = async () => {
+      const text = $("#flashAdd").value.trim(); if (!text) return;
+      const at = !vplayer.paused ? v2a(vplayer.currentTime) : !player.paused ? playFrom + player.currentTime : (d.duration || 0);
+      await markAct({action: "add", kind: "闪念", start: at, end: at + 1, text}); toast("记下了");
+    };
+    $("#flashAdd").onkeydown = e => { if (e.key === "Enter" && !e.isComposing) go3(); };
+    $("#flashAddGo").onclick = go3;
+  }
   $$(".krow").forEach(row => {
     const m = d.marks.find(x => x.id === +row.dataset.id);
     row.querySelector("[data-play]").onclick = () => play(m.start, Math.max(m.end, m.start + 15), -1);
@@ -1023,6 +1148,8 @@ function v2a(t) {
   let [a, v] = m[0]; for (const x of m) if (x[1] <= t) [a, v] = x; return a + (t - v);
 }
 function play(start, end, k) {
+  lastFollow = -1;
+  if (S.follow && !(S.detail?.video)) end = Math.max(end, start + 120);
   if (S.detail?.video && S.detail.id === S.selected) {
     playing = k; playFrom = 0;
     player.pause();
@@ -1043,10 +1170,31 @@ function stopPlay() {
   const ph = $("#playhead"); if (ph) ph.hidden = true;
 }
 player.ontimeupdate = () => {
-  const ph = $("#playhead"), D = S.detail?.duration;
-  if (ph && D) ph.style.left = (playFrom + player.currentTime) / D * 100 + "%";
+  const ph = $("#playhead"), D = S.detail?.duration, t = playFrom + player.currentTime;
+  if (ph && D) ph.style.left = t / D * 100 + "%";
+  followAt(t, !player.paused);
 };
-player.onended = stopPlay;
+player.onended = () => {           // 跟读时一段接一段播下去
+  const d = S.detail, next = playFrom + (player.duration || 0);
+  if (S.follow && d && next < (d.duration || 0) - 0.5) play(next, next + 120, -1);
+  else stopPlay();
+};
+let lastFollow = -1, followScroll = 0;
+function followAt(t, playing) {
+  const d = S.detail; if (!d?.subs) return;
+  const i = subAt(t);
+  if (i === lastFollow) return;
+  lastFollow = i;
+  $$(".read .s.now").forEach(x => x.classList.remove("now"));
+  if (!S.follow || i < 0) return;
+  const els = $$(`.read .s[data-si="${i}"]`);
+  els.forEach(x => x.classList.add("now"));
+  const box = $("#detail"), el = els[0];
+  if (playing && el && Date.now() - followScroll > 800) {
+    const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top < b.top + 90 || r.bottom > b.bottom - 60) { followScroll = Date.now(); el.scrollIntoView({block: "center", behavior: "smooth"}); }
+  }
+}
 
 /* ---------------- 日历 ---------------- */
 const MODE_NAME = {offline: "线下会议", online: "线上会议", screen: "录屏会议"};
@@ -1200,9 +1348,12 @@ vplayer.ontimeupdate = () => {
   if (k !== lastPara) {
     lastPara = k;
     $$(".read .trow").forEach(r => r.classList.toggle("playing", +r.dataset.k === k));
-    if (!vplayer.paused && $("#vfollow")?.checked) $(`.read .trow[data-k="${k}"]`)?.scrollIntoView({block: "center", behavior: "smooth"});
   }
+  followAt(t, !vplayer.paused);
 };
+function syncFollowBtn() { $("#vfollow").setAttribute("aria-pressed", S.follow); }
+$("#vfollow").onclick = () => { S.follow = !S.follow; localStorage.setItem("follow", S.follow ? "1" : "0"); syncFollowBtn(); renderDetail(); };
+syncFollowBtn();
 $("#vmini").onclick = () => { S.vhide = true; localStorage.setItem("vhide", "1"); syncVideo(); renderDetail(); };
 (() => {          // 拖动中间的分隔条调整视频宽度
   const bar = $("#vsplit");
@@ -1507,8 +1658,24 @@ async function loadAccounts() {
     if (!r.ok) toast(j.detail || "导入失败", true); else { toast(j.ok ? "导入好了，已登录" : "导入了，但没找到登录信息", !j.ok); loadAccounts(); }
   });
 }
+const fmtBytes = b => b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? Math.round(b / 1e6) + " MB" : Math.round((b || 0) / 1e3) + " KB";
+async function loadStorage() {
+  const st = await api("/api/storage");
+  $("#storeBox").innerHTML = `<div class="ustats" style="grid-template-columns:repeat(3,1fr)">
+      <div><b class="mono">${fmtBytes(st.total)}</b><span>会议一共占用</span></div>
+      <div><b class="mono">${st.meetings}</b><span>场会议 · 原始录音和视频 ${fmtBytes(st.media)}</span></div>
+      <div><b class="mono">${st.favorites}</b><span>场收藏 · ${fmtBytes(st.fav_bytes)}，不参与清理</span></div></div>
+    <div class="store-acts">${[7, 30, 90].map(n => `<button class="btn sec sm" data-clean="${n}" ${st.by_age[n] ? "" : "disabled"}>清理 ${n} 天前的（${fmtBytes(st.by_age[n] || 0)}）</button>`).join("")}</div>
+    <div class="hint" style="margin-top:8px">只删原始录音和视频文件；文字稿、纪要和用来回放的压缩音频都保留。收藏的会议不会动。数据在 <span class="mono sel">${esc(st.folder)}</span></div>`;
+  $$("[data-clean]").forEach(b => b.onclick = async () => {
+    if (!await ask(`清理 ${b.dataset.clean} 天前会议的原始录音和视频？`, "文字稿、纪要和回放用的音频会保留，收藏的会议不动。删掉的原始文件不能恢复。", "清理")) return;
+    const r = await api("/api/storage/clean", {method: "POST", body: {days: +b.dataset.clean}});
+    toast(`清理了 ${r.meetings} 场会议，腾出 ${fmtBytes(r.freed)}`); loadStorage();
+  });
+}
 async function loadSettings() {
   renderHotkey();
+  loadStorage().catch(() => {});
   loadAccounts().catch(() => {});
   loadUsage().catch(() => {});
   loadAgent().catch(() => {});
@@ -1641,6 +1808,7 @@ addEventListener("keydown", e => {
   if (e.ctrlKey && k === "r") { e.preventDefault(); if (!$("#recBtn").disabled) $("#recBtn").click(); }
   if (e.ctrlKey && k === "i") { e.preventDefault(); openImport(); }
   if (e.ctrlKey && k === "m") { e.preventDefault(); markNow(); }
+  if (e.ctrlKey && k === "j" && S.state.recording) { e.preventDefault(); go("rec"); $("#flashInp").focus(); }
   if (e.ctrlKey && k === "f") { e.preventDefault(); if (S.page !== "video") go("meet"); $("#search").focus(); }
 });
 addEventListener("pywebviewready", () => {

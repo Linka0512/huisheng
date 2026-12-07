@@ -1,13 +1,66 @@
 """全局配置。"""
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-RECORDINGS_DIR = ROOT / "recordings"      # 每场会议一个子文件夹
-VOICEPRINT_DIR = ROOT / "voiceprints"     # 声纹库
-HOTWORDS_FILE = ROOT / "hotwords.txt"     # 热词（人名、术语），提升精校识别率
-MODEL_CACHE = ROOT / "models"             # 模型下载缓存
+import os  # noqa: E402
 
-VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").exists() else "dev"
+# 目录结构：
+#   会声/            启动.bat、安装.bat、说明文档
+#   会声/app/        程序（ROOT）
+#   会声/data/       你的数据：会议、声纹、想法、日程、设置、模型……（DATA）
+ROOT = Path(__file__).resolve().parent
+BASE = ROOT.parent if ROOT.name == "app" else ROOT
+DATA = Path(os.environ["HUISHENG_DATA"]) if os.environ.get("HUISHENG_DATA") else BASE / "data"   # 测试时可指定别的数据目录
+DATA_ITEMS = ["recordings", "favorites", "voiceprints", "notes", "cookies", "models", "logs", "hotwords.txt",
+              "settings.json", "calendar.json", "usage.jsonl", "crash.log"]
+
+
+def _migrate():
+    """旧版本把数据放在程序旁边：第一次启动新版本时挪进 data 文件夹（同一个盘里改名，瞬间完成，不复制不删除）。"""
+    DATA.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("HUISHENG_DATA"):
+        return {}
+    moved = {}
+    for name in DATA_ITEMS:
+        dst = DATA / name
+        for old in (BASE / name, ROOT / name):
+            if old == dst or not old.exists() or dst.exists():
+                continue
+            try:
+                old.rename(dst)
+            except OSError:
+                moved[name] = old             # 挪不动（被占用）：这次先继续用旧位置
+            break
+    return moved
+
+
+_left = _migrate()
+
+
+def data_path(name):
+    return _left.get(name, DATA / name)
+
+
+RECORDINGS_DIR = data_path("recordings")       # 每场会议一个子文件夹
+FAVORITES_DIR = data_path("favorites")         # 收藏的会议：单独放，不参与清理
+VOICEPRINT_DIR = data_path("voiceprints")      # 声纹库
+HOTWORDS_FILE = data_path("hotwords.txt")      # 热词（人名、术语），提升识别率
+MODEL_CACHE = data_path("models")              # 模型下载缓存
+NOTES_DIR = data_path("notes")
+COOKIE_DIR = data_path("cookies")
+CALENDAR_FILE = data_path("calendar.json")
+USAGE_FILE = data_path("usage.jsonl")
+LOG_DIR = data_path("logs")
+CRASH_LOG = data_path("crash.log")
+
+
+def meeting_path(mid):
+    """会议文件夹：收藏的在 favorites，其余在 recordings。"""
+    f = FAVORITES_DIR / mid
+    return f if f.is_dir() else RECORDINGS_DIR / mid
+
+
+_vf = next((p for p in (BASE / "VERSION", ROOT / "VERSION") if p.exists()), None)
+VERSION = _vf.read_text(encoding="utf-8").strip() if _vf else "dev"
 
 SR = 16000                                # 统一采样率
 
@@ -33,7 +86,7 @@ LIVE_NAME_MIN_SEC = 2.0                   # 实时字幕里，至少这么长的
 ONLINE_CLUSTER_TH = 0.50                  # 实时聚类：归为已有说话人的阈值
 OFFLINE_CLUSTER_TH = 0.45                 # 精校聚类：两段声音相似度高于此值视为同一人
 
-SETTINGS_FILE = ROOT / "settings.json"
+SETTINGS_FILE = data_path("settings.json")
 LANGUAGES = {                             # 设置项 -> (实时 SenseVoice 语种, 精校用的模型)
     "zh": ("zh", "paraformer"),           # 中文（推荐）
     "mixed": ("auto", "paraformer"),      # 中英混合
@@ -68,7 +121,7 @@ def save_settings(**kw):
     return d
 
 
-for d in (RECORDINGS_DIR, VOICEPRINT_DIR, MODEL_CACHE):
+for d in (RECORDINGS_DIR, FAVORITES_DIR, VOICEPRINT_DIR, MODEL_CACHE, NOTES_DIR, COOKIE_DIR, LOG_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 if not HOTWORDS_FILE.exists():

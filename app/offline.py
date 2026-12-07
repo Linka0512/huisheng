@@ -220,7 +220,7 @@ def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, l
                                              encoding="utf-8")
     if embs:
         np.savez(meeting_dir / "speakers.npz", **embs)
-    keep = [m for m in load_marks(meeting_dir) if m.get("kind") == "手动"]
+    keep = [m for m in load_marks(meeting_dir) if m.get("kind") in ("手动", "闪念")]
     save_marks(meeting_dir, keep + suggest_marks(result["sentences"]))
     write_outputs(meeting_dir)
     progress("精校完成")
