@@ -7,6 +7,11 @@ $ErrorActionPreference = "Continue"
 # 本脚本在 app 文件夹里；环境（.venv）装在上一层，也就是会声的根目录
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# 从 PowerShell 7 里启动时会继承它的模块路径，Windows PowerShell 5.1 加载那些模块会报错；换回 5.1 自己的
+$env:PSModulePath = @(
+    (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "WindowsPowerShell\Modules"),
+    [Environment]::GetEnvironmentVariable("PSModulePath", "Machine")
+) -join ";"
 # 安装过程记到 data\logs\install.log，出问题时可以把它发给作者
 New-Item -ItemType Directory -Force -Path "data\logs" | Out-Null
 try { Start-Transcript -Path "data\logs\install.log" -Append | Out-Null } catch {}
