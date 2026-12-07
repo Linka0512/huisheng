@@ -65,10 +65,10 @@ if ($have -ne $want) {
 
 # 4. 其余依赖
 Say "安装其余依赖"
-& $uv pip install --python $py -r appequirements.txt --index-url $PipMirror
+& $uv pip install --python $py -r app/requirements.txt --index-url $PipMirror
 if ($LASTEXITCODE -ne 0) {
     Say "镜像失败，改用官方源"
-    & $uv pip install --python $py -r appequirements.txt --index-url $PipOfficial
+    & $uv pip install --python $py -r app/requirements.txt --index-url $PipOfficial
     if ($LASTEXITCODE -ne 0) { Fail "依赖安装失败，请检查网络后重新运行 安装.bat" }
 }
 
