@@ -10,7 +10,7 @@ permissions:
 jobs:
   macos-test:
     runs-on: macos-latest      # Apple 芯片（arm64）
-    timeout-minutes: 90
+    timeout-minutes: 240
     env:
       HUISHENG_DATA: ${{ github.workspace }}/ci-data
     steps:
@@ -19,7 +19,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ci-data/models
-          key: funasr-models-v1
+          key: funasr-models-${{ github.run_id }}
+          restore-keys: funasr-models-
       - name: 安装（和用户双击 安装.command 一样）
         run: /bin/bash app/install.sh
       - name: 自检
@@ -33,7 +34,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ci-data/models
-          key: funasr-models-v1
+          key: funasr-models-${{ github.run_id }}
         continue-on-error: true
 
   release:

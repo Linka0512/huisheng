@@ -74,7 +74,7 @@ srv = subprocess.Popen([PY, "-c", "import uvicorn,server;uvicorn.run(server.app,
                        cwd=str(APP))
 try:
     st = {}
-    for _ in range(200):
+    for _ in range(1200):            # 第一次要下载实时识别模型，GitHub 到 ModelScope 的网速有时很慢
         time.sleep(3)
         try:
             st = json.load(urllib.request.urlopen("http://127.0.0.1:41799/api/state", timeout=3))
