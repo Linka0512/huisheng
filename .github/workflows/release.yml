@@ -37,12 +37,46 @@ jobs:
           key: funasr-models-${{ github.run_id }}
         continue-on-error: true
 
+  windows-setup:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: 编译安装程序
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Force src, out | Out-Null
+          git archive --format=tar -o src.tar HEAD
+          tar -xf src.tar -C src
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" "/DSrc=$PWD\src" "/O$PWD\out" installer\huisheng.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem out
+      - name: 静默安装一遍（和用户双击安装程序一样，只是不弹窗）
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem out\*.exe)[0].FullName
+          Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/DIR=C:\hs','/TASKS=' -Wait
+          Get-Content C:\hs\data\logs\install.log -Tail 30
+          C:\hs\.venv\Scripts\python.exe -c "import torch,funasr,uvicorn,webview,fastapi,yt_dlp;print('ok', torch.__version__)"
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: out/*.exe
+
   release:
-    needs: macos-test
+    needs: [macos-test, windows-setup]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
       - name: 打包
         run: |
           V="${GITHUB_REF_NAME}"
@@ -64,4 +98,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           V="${GITHUB_REF_NAME}"
-          gh release create "$V" "huisheng-$V-windows.zip" "huisheng-$V-macos-arm64.zip" --title "会声 $V" --notes-file notes.md
+          gh release create "$V" "huisheng-$V-windows-setup.exe" "huisheng-$V-windows.zip" "huisheng-$V-macos-arm64.zip" --title "会声 $V" --notes-file notes.md
