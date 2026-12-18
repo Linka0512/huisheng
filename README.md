@@ -15,7 +15,7 @@
    Windows 可能提示“已保护你的电脑”，点「更多信息 → 仍要运行」
 2. 选安装位置（默认 `C:\huisheng`；路径里不能有中文和空格），一路「下一步」。
    安装时会联网装运行环境（Python、PyTorch：有 NVIDIA 显卡装显卡版，否则 CPU 版），第一次大约 10–30 分钟，会弹出一个窗口显示进度
-3. 装完桌面和开始菜单里有「会声」。第一次打开会自动下载识别模型（约 3 GB），之后每次启动约半分钟；标题栏中间显示“就绪”后就能录
+3. 装完桌面和开始菜单里有「会声」。第一次打开会自动下载识别模型（约 3 GB）。模型加载期间可以直接录音，就绪后再处理
 
 > 卸载：Windows 设置 → 应用 → 会声。卸载时会问要不要保留你的录音和数据。
 > 安装中途断网：再运行一次安装程序，或双击安装目录里的 `安装.bat`，已下载的不会重复下载。安装过程记在 `data\logs\install.log`。
@@ -23,6 +23,10 @@
 > 不想用安装程序：下载 `huisheng-vX.Y.Z-windows.zip`，解压到路径里没有中文和空格的文件夹，双击 `安装.bat`，装完双击 `会声.lnk`。
 
 ## 安装（Mac）
+
+下载 [Releases](../../releases/latest) 中的 **`huisheng-vX.Y.Z-macos-arm64.dmg`**，打开后将「会声」拖到「应用程序」。首次运行会联网安装运行环境和模型。应用使用本地签名，未经 Apple 公证，系统可能阻止打开。日志在 `~/Library/Application Support/Huisheng/data/logs/app.log`。
+
+DMG 版不会自动迁移 ZIP 版的录音。已有 ZIP 版用户可以继续在原目录更新。ZIP 版安装步骤如下。
 
 1. 到 [Releases](../../releases/latest) 下载最新的 `huisheng-vX.Y.Z-macos-arm64.zip`，解压（例如放到“文稿”里）
 2. **右键**点 `安装.command` → 打开 → 再点「打开」。第一次必须右键打开，直接双击会提示“无法验证开发者”。
@@ -37,9 +41,17 @@ Mac 版和 Windows 版的区别：
   然后在“音频 MIDI 设置”里新建一个“多输出设备”（勾上扬声器 / 耳机和 BlackHole），把它设为声音输出。会声会自动把 BlackHole 当作“电脑声音”。
   没装时只录你的麦克风
 
+## Android 预览版
+
+Android 8.0 以上的 ARM64 手机可安装 [Releases](../../releases/latest) 的 `huisheng-vX.Y.Z-android-arm64.apk`。允许麦克风权限后即可录音，切到后台会停止录音并开始分段转写。历史录音保存在应用私有目录，可重新转写、分享文字、导出 WAV。卸载会删除这些数据，请先导出。预览版使用临时签名时，不同构建无法覆盖安装。
+
+APK 内置 [SenseVoiceSmall 的 INT8 ONNX 权重](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17)，原作者为 FunAudioLLM / FunASR。使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在本机推理，无需联网。暂未移植桌面端的实时字幕、声纹、精校、AI 纪要及同步。
+
+构建环境为 Linux、JDK 17、Android SDK 35 和 Gradle 8.11.1。在仓库根目录执行 `bash .github/scripts/android_assets.sh` 后运行 `gradle -p android assembleRelease`。发布工作流默认使用临时签名和独立的 `.preview` 包名。长期发布需在仓库的 Actions Secrets 配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，并妥善备份签名密钥。
+
 ## 更新
 
-Windows：直接运行新版本的安装程序，会装到原来的位置。Mac 和免安装版：下载新版本的 zip，解压后把里面的文件**全部复制到原来的文件夹覆盖**，再运行一次 `安装.bat`（Mac 是 `安装.command`）。
+Windows 直接运行新版安装程序。Mac DMG 版替换「应用程序」里的会声，数据保存在 `~/Library/Application Support/Huisheng/data`。Mac ZIP 版和 Windows 免安装版下载新版本的 zip，解压后把里面的文件**全部复制到原来的文件夹覆盖**，再运行一次 `安装.bat`（Mac 是 `安装.command`）。
 录音、声纹、想法、日程、设置都在 `data` 文件夹里，不会被覆盖。当前版本在「设置 → 语音识别模型与设备」里能看到。
 从 v0.1.0 升级：旧版的数据放在根目录，第一次启动新版时会自动挪进 `data` 文件夹（只是改名，不复制不删除）；
 根目录里旧的 `.py` 文件和 `web` 文件夹可以删掉。接入过 Agent 的，要到「设置 → 接入 Agent」重新复制一次配置（程序路径变成了 `app\mcp_server.py`）。

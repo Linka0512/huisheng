@@ -7,7 +7,13 @@ val releaseVersion = file("../VERSION").readText().trim()
 val (major, minor, patch) = releaseVersion.split(".").map(String::toInt)
 val signingFile = System.getenv("ANDROID_SIGNING_FILE")
 
+kotlin { jvmToolchain(17) }
+
 android {
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
     namespace = "com.linka.huisheng"
     compileSdk = 35
     defaultConfig {

@@ -5,10 +5,17 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 要验证的平台
+        type: choice
+        options: [all, android, macos, windows]
+        default: all
 permissions:
   contents: read
 jobs:
   macos-app:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -21,6 +28,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -64,6 +72,7 @@ jobs:
           if-no-files-found: error
 
   macos-test:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest      # Apple 芯片（arm64）
     timeout-minutes: 240
     env:
@@ -93,6 +102,7 @@ jobs:
         continue-on-error: true
 
   windows-setup:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
