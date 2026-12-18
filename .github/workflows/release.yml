@@ -77,7 +77,7 @@ jobs:
   apk-smoke:
     needs: android
     if: ${{ !cancelled() && (needs.android.result == 'success' || inputs.platform == 'verify-apk') }}
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       actions: read
@@ -92,9 +92,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: 提取 APK 内的模型和词表，用系统合成的普通话验证离线推理
+      - name: 提取 APK 内的模型和词表，用 FunASR 官方普通话样音验证离线推理
         run: |
           python -m pip install sherpa-onnx==1.13.2 numpy soundfile
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/modelscope/FunASR/dcaf47aef68d58aeb5496e8a072955b4bbf907e7/runtime/funasr_api/asr_example.wav -o sample.wav
+          echo "a1bd32dc78493c123f9625a66deee562aed2895f53fbc39f2cca3be7e6f4f20f  sample.wav" | sha256sum -c -
           python .github/scripts/apk_smoke.py
 
   macos-test:
