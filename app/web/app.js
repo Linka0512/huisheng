@@ -110,24 +110,24 @@ function runningJob() { return S.state.jobs.find(j => j.status === "running"); }
 function renderStatus() {
   const st = S.state, el = $("#tbStatus");
   const r = st.recording, j = runningJob();
-  if (st.models === "loading") el.innerHTML = `<span class="pd idle"></span>正在加载识别模型`;
-  else if (st.models === "error") el.innerHTML = `<span class="pd bad"></span>识别模型加载失败，请重启`;
-  else if (st.note) el.innerHTML = `<span class="pd rec"></span>正在记想法 <span class="mono" id="tbNoteClock">${clock(st.note.elapsed)}</span><span class="label">再按 ${esc(st.hotkey?.label || "")} 结束</span>`;
+  if (st.note) el.innerHTML = `<span class="pd rec"></span>正在记想法 <span class="mono" id="tbNoteClock">${clock(st.note.elapsed)}</span><span class="label">再按 ${esc(st.hotkey?.label || "")} 结束</span>`;
   else if (r) el.innerHTML = `<span class="pd rec"></span>正在录「${esc(r.title)}」<span class="mono" id="tbClock">${clock(S.live.t || r.elapsed)}</span>`;
   else if (j) el.innerHTML = `<span class="pd run"></span>正在精校「${esc(j.title)}」<span class="label">${esc(j.stage)}</span>`;
+  else if (st.models === "loading") el.innerHTML = '<span class="pd idle"></span>模型加载中 · 可以录音';
+  else if (st.models === "error") el.innerHTML = '<span class="pd bad"></span>实时字幕不可用 · 可以录音';
   else el.innerHTML = `<span class="pd ok"></span>就绪 · ${esc(st.device || "")}`;
 
   const btn = $("#recBtn");
-  btn.disabled = st.models !== "ready";
+  btn.disabled = false;
   btn.className = r ? "btn rd" : "btn sec";
   btn.innerHTML = r ? `<span class="sq"></span>停止录音<span class="kbd">Ctrl R</span>` : `<span class="dot"></span>开始录音<span class="kbd">Ctrl R</span>`;
   $("#navRec").hidden = !r;
   $("#navNote").hidden = !st.note;
   renderNoteLive();
   if (S.page === "settings") renderHotkey();
-  $("#startBtn").disabled = st.models !== "ready" || !!r;
+  $("#startBtn").disabled = !!r;
   $("#startHint").textContent = st.models === "ready" ? "停止后自动整理成文字稿" :
-    st.models === "error" ? "识别模型加载失败，请重启程序" : "正在加载识别模型，首次需要半分钟";
+    "现在可录音，本场停止后再转写";
 }
 
 /* ---------------- WebSocket ---------------- */
@@ -155,6 +155,7 @@ function handle(m) {
         window.Briefing?.reset();
       }
       if (r) { S.live.paused = r.paused; renderLiveHead(); $("#liveSub").textContent = r.screen ? "正在录屏和录音。停止后整理成文字稿，画面和文字一一对应" : "实时字幕，停止后自动整理成文字稿"; }
+      if (r && r.captions === false) $("#liveSub").textContent = "正在保存录音 · 本场停止后再转写";
       if (was !== !!r && S.page === "rec") go("rec");
       renderStatus(); renderQueue();
       if (S.page === "settings") loadSettings();
@@ -199,7 +200,8 @@ function handle(m) {
     case "jobs":
       S.state.jobs = m.jobs; renderStatus(); renderQueue();
       if (S.detail && S.detail.status === "processing") {
-        const j = S.state.jobs.find(x => x.id === S.detail.id);
+        const j = S.state.jobs.findLast(x => x.id === S.detail.id);
+        if(j && $("#stageProgress")) $("#stageProgress").value=stagePc(j);
         const el = $("#stageText"); if (j && el) el.textContent = j.stage;
       }
       break;
@@ -361,7 +363,7 @@ function renderRecLang() {
   $("#fTr").disabled = !hasAI();
 }
 async function startRecording() {
-  if (S.state.recording || S.state.models !== "ready") return;
+  if (S.state.recording) return;
   const micSel = $("#fMic"), sysSel = $("#fSys");
   localStorage.setItem("mic", micSel.selectedOptions[0]?.textContent || "");
   localStorage.setItem("sys", sysSel.selectedOptions[0]?.textContent || "");
@@ -681,9 +683,9 @@ function renderDetail() {
   if (d.status === "recording") {
     html += `<div class="dbody"><div class="card state-card"><h3><span class="pd rec"></span>这场会还在录</h3><p>实时字幕在录音页，停止后会自动整理。</p><div class="acts"><button class="btn pri" id="goLive">看实时字幕</button></div></div></div>`;
   } else if (d.status === "processing") {
-    const j = S.state.jobs.find(x => x.id === d.id);
+    const j = S.state.jobs.findLast(x => x.id === d.id);
     const dl = j?.status === "downloading";
-    html += `<div class="dbody"><div class="card state-card"><h3><span class="pd run"></span>${dl ? "正在下载视频" : "正在整理文字稿"}</h3><p id="stageText">${esc(j ? j.stage : "排队中")}</p></div>
+    html += `<div class="dbody"><div class="card state-card"><h3><span class="pd run"></span>${dl ? "正在下载视频" : "正在整理文字稿"}</h3><p id="stageText">${esc(j ? j.stage : "排队中")}</p><progress id="stageProgress" value="${j?stagePc(j):0}"></progress></div>
       ${d.live ? `<div class="h4" style="margin-bottom:8px">录音时的实时字幕</div><div class="live-log">${esc(d.live)}</div>` : ""}</div>`;
   } else if (!done) {
     html += d.video_url && !d.video
@@ -785,6 +787,10 @@ function usageLine(u, cost, cur) {
 }
 const MODEL_NAME = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-haiku-5-5": "Claude Haiku 5.5"};
 const minutesFeedback = new Map();
+function aiProgress(stage) {
+  const parts = /(\d+)\/(\d+)/.exec(stage || "");
+  return '<progress class="ai-progress" aria-label="处理进度" '+(parts?'max="'+parts[2]+'" value="'+Math.max(0,+parts[1]-1)+'"':'')+'></progress>';
+}
 function proofreadStatus(ai) {
   const failed = ai.status === "error";
   return `<span class="pd ${failed ? "bad" : "run"}"></span><span>${esc(failed ? ai.error : ai.stage)}</span><span class="grow"></span><button class="btn sec sm" data-proof-retry="${esc(ai.run_id)}">${failed ? "重试校对" : "重新启动校对"}</button>`;
@@ -792,9 +798,9 @@ function proofreadStatus(ai) {
 function minutesBody(d) {
   const proof = d.ai?.task === "proofread" && ["running", "error"].includes(d.ai.status);
   const ai = proof ? {status:"none"} : d.ai || {status:"none"};
-  if (proof && d.ai.status === "running") return `<div class="pr-bar">${proofreadStatus(d.ai)}</div>`;
+  if (proof && d.ai.status === "running") return `<div class="pr-bar">${proofreadStatus(d.ai)}</div>${aiProgress(d.ai.stage)}`;
   if (ai.status === "running")
-    return `<div class="card state-card"><h3><span class="pd run"></span>${esc(ai.stage || "AI 处理中")}</h3><p>一小时的会议大约要一两分钟。</p></div>`;
+    return `<div class="card state-card"><h3><span class="pd run"></span>${esc(ai.stage || "AI 处理中")}</h3>${aiProgress(ai.stage)}</div>`;
   const hasKey = hasAI();
   let html = proof ? `<div class="pr-bar">${proofreadStatus(d.ai)}</div>` : "";
   if (ai.status === "error")
@@ -838,7 +844,7 @@ function minutesBody(d) {
     sec("金句", x.quotes || [], i => `<div class="mi">${t(i.start_sec)}<p class="quote">“${esc(i.text)}”</p></div>`) +
     sec("待解决的问题", x.issues || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("议题", x.topics || [], i => `<div class="mi">${t(i.start_sec)}<p><b>${esc(i.title)}</b>　${esc(i.summary)}</p></div>`) +
-    `<div class="mins-foot"><button class="btn sec sm" id="exportBtn2">导出纪要 ▾</button><button class="btn gh sm" id="minEdit">编辑</button><span class="src-note">由 ${esc(m.provider ? m.provider + " · " : "")}${esc(MODEL_NAME[m.model] || m.model)} 生成 · ${usageLine(m.usage, m.cost ?? m.cost_usd, m.currency || "$")} · ${esc(m.created.replace("T", " ").slice(0, 16))}${
+    `<div class="mins-foot"><button class="btn sec sm" id="exportBtn2">导出纪要 ▾</button><button class="btn gh sm" id="minEdit">编辑</button><span class="src-note">由 ${esc(m.provider ? m.provider + " · " : "")}${esc(MODEL_NAME[m.model] || m.model)} 生成 · ${usageLine(m.usage, m.cost ?? m.cost_usd, m.currency || "$")} · ${esc((m.created||d.created).replace("T", " ").slice(0, 16))}${
       d.usage ? `<br>这场会议的 AI 用量合计：${d.usage.calls} 次调用 · ${costText(d.usage.cost) || fmtTok(d.usage.input + d.usage.cache_read + d.usage.cache_write + d.usage.output) + " tokens"}` : ""}</span>
       ${hasKey ? `<button class="btn gh sm" data-gen>重新生成</button>` : ""}</div></div>`;
   return html;
@@ -1050,6 +1056,21 @@ function bindDetail() {
     toast(`已删除「${d.title}」`); S.selected = null; S.detail = null; renderDetail(); loadMeetings();
   });
   $("#goLive") && ($("#goLive").onclick = () => go("rec"));
+  if (d.kind==="meeting" && !d.archive && d.status!=="recording" && S.minEdit?.id!==id) {
+    const button=document.createElement("button");
+    button.className="btn sec sm";button.id="archiveMeeting";
+    button.textContent=d.archived?"移回列表":"归档会议";
+    $("#dTitle").closest(".ttl").after(button);
+    button.onclick=async()=>{
+      button.disabled=true;
+      try {
+        await api("/api/meetings/"+encodeURIComponent(id)+"/archive",d.archived?{method:"DELETE"}:{method:"POST",body:{local:true}});
+        if(S.selected===id)await loadDetail(id,true);
+        await loadMeetings();
+        toast(d.archived?"已移回列表":"已移入「已归档」");
+      }finally{button.disabled=false}
+    };
+  }
   $("#reprocess") && ($("#reprocess").onclick = async () => { await api(`/api/meetings/${encodeURIComponent(id)}/process`, {method: "POST"}); toast(d.video_url && !d.video ? "重新开始下载" : "已重新加入整理队列"); });
   $$("[data-go-settings]").forEach(b => b.onclick = () => { go("settings"); selectSettingsPanel(b.dataset.goSettings || "providers"); });
   $("#exportBtn") && ($("#exportBtn").onclick = e => openExport(e.currentTarget, id));
@@ -2195,6 +2216,9 @@ function setImpTab(t) {
   impTab = t;
   $$("#impTab [data-itab]").forEach(b => b.setAttribute("aria-pressed", b.dataset.itab === t));
   $("#impLink").hidden = t !== "link"; $("#impFile").hidden = t !== "file";
+  $("#impHistory").hidden = t !== "history";
+  $("#queue").hidden = t === "history";
+  if(t==="history") refreshImportHistory();
   if (t === "link") setTimeout(() => $("#vUrl").focus(), 50);
 }
 $$("#impTab [data-itab]").forEach(b => b.onclick = () => setImpTab(b.dataset.itab));
@@ -2231,7 +2255,7 @@ $("#vUrl").onkeydown = e => { if (e.key === "Enter") probeVideo(); };
 $("#vStart").onclick = async () => {
   if (!vInfo) return;
   const r = await api("/api/video/import", {method: "POST", body: {info: vInfo, language: vLang}});
-  toast(`开始下载「${vInfo.title}」，下完自动转文字${["en", "ja", "ko"].includes(vLang) || vLang === "auto" ? "，外语会翻译成中文" : ""}`);
+  toast(r.duplicate?"该链接已导入，已打开原记录":"开始下载，完成后自动转文字");
   $("#vUrl").value = ""; $("#vCard").hidden = true; vInfo = null;
   closeImport(); go("video"); S.selected = r.id; loadDetail(r.id);
 };
@@ -2283,25 +2307,62 @@ function renderImpTarget() {
   $$("#impLang [data-l]").forEach(b => b.onclick = () => { impLang = b.dataset.l; renderImpTarget(); });
 }
 $$("#impTarget [data-t]").forEach(b => b.onclick = () => { impTarget = b.dataset.t; renderImpTarget(); });
+let historyRows=[], historyTicket=0;
+function showImportHistory(){
+  const query=$("#historySearch").value.trim().toLowerCase();
+  const labels={queued:"排队中",running:"整理中",done:"已完成",error:"失败",empty:"未识别到语音",unprocessed:"待处理",downloading:"下载中",transcribing:"转写中"};
+  const types={meet:"会议",video:"视频",notes:"随手记"};
+  const rows=historyRows.filter(r=>(r.title+" "+r.original).toLowerCase().includes(query));
+  const box=$("#historyRows");
+  box.innerHTML=rows.map((r,i)=>'<button data-history="'+i+'" class="'+(r.status==="error"?"failed":"")+'"><b>'+esc(r.title)+'</b><span>'+
+    esc(r.status==="running"&&r.stage?r.stage:labels[r.status]||"已导入")+'</span><small>'+types[r.kind]+' · '+esc(r.created.slice(0,16).replace("T"," "))+' · '+esc(r.original)+'</small></button>').join("")||
+    '<p class="hint">'+(query?"没有匹配的记录":"暂无导入记录")+'</p>';
+  box.onclick=e=>{
+    const button=e.target.closest("[data-history]");
+    if(!button)return;
+    const row=rows[button.dataset.history];
+    closeImport();
+    Reader.visit({...row,tab:row.kind==="video"?"read":"minutes"});
+  };
+}
+async function refreshImportHistory(){
+  const ticket=++historyTicket;
+  if(!scrim.classList.contains("on")||impTab!=="history")return;
+  const rows=await api("/api/import/history");
+  if(ticket!==historyTicket)return;
+  historyRows=rows;showImportHistory();
+}
+$("#historySearch").oninput=showImportHistory;
+setInterval(()=>{if(impTab==="history"&&scrim.classList.contains("on"))refreshImportHistory()},4000);
 function upload(files) {
   if (!files.length) return;
+  if(uploading)return toast("上一次上传尚未完成");
+  const target=impTarget;
   const fd = new FormData(); files.forEach(f => fd.append("files", f));
   const xhr = new XMLHttpRequest();
-  uploading = {name: files.length > 1 ? `${files[0].name} 等 ${files.length} 个文件` : files[0].name, pc: 0};
-  renderQueue();
+  uploading = {name: files[0].name+(files.length>1?" 等 "+files.length+" 个文件":""), pc: 0};
+  setImpTab("file");renderQueue();
   xhr.upload.onprogress = e => { if (e.lengthComputable) { uploading.pc = e.loaded / e.total; renderQueue(); } };
+  xhr.responseType="json";
   xhr.onload = () => {
     uploading = null;
-    if (xhr.status === 200) toast(impTarget === "note" ? `已导入 ${files.length} 条想法，正在转文字` : `已加入整理队列：${files.length} 个文件`);
-    else toast("上传失败：" + (JSON.parse(xhr.responseText || "{}").detail || xhr.status), true);
-    renderQueue(); loadMeetings();
+    const result=xhr.response||{};
+    if (xhr.status === 200) {
+      const skipped=result.duplicates?.length||0;
+      toast("已导入 "+result.ids.length+" 项"+(skipped?"，跳过 "+skipped+" 项重复内容":""));
+      if(skipped)setImpTab("history");
+    } else toast(result.detail||"上传失败",true);
+    renderQueue(); loadMeetings();refreshImportHistory();
   };
   xhr.onerror = () => { uploading = null; toast("上传失败", true); renderQueue(); };
-  xhr.open("POST", `/api/import?target=${impTarget}&language=${impTarget === "video" ? impLang : ""}`); xhr.send(fd);
+  xhr.open("POST", "/api/import?target="+target+"&language="+(target==="video"?impLang:"")); xhr.send(fd);
 }
 const STAGE_PC = [["读取", .08], ["加载", .15], ["精校识别", .45], ["区分", .75], ["匹配", .9], ["完成", 1]];
 function stagePc(j) {
   if (j.status === "done") return 1; if (j.status === "queued") return 0;
+  const part=/(\d+)\/(\d+)/.exec(j.stage||"");
+  if(part && j.stage.includes("精校"))return .18+.52*(+part[1]-1)/+part[2];
+  if(j.stage?.includes("降噪"))return .71;
   const hit = STAGE_PC.find(([k]) => (j.stage || "").includes(k)); return hit ? hit[1] : .05;
 }
 function renderQueue() {

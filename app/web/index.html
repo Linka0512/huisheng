@@ -507,7 +507,7 @@
           <h2>Obsidian 知识库</h2>
           <label class="field"><span>知识库根目录</span><input class="inp" id="vaultPath" placeholder="包含 .obsidian 的本地文件夹"></label>
           <button id="vaultPick" class="btn sec sm" hidden>选择文件夹</button>
-          <label class="field"><span>会议归档目录</span><input class="inp" id="vaultFolder" value="会声/会议"></label>
+          <label class="field"><span>纪要导出与归档目录</span><input class="inp" id="vaultFolder" value="会声/会议"></label>
           <div class="settings-links"><button class="btn pri" id="vaultSave">连接并打开</button><button class="btn gh" id="vaultDisconnect" hidden>断开连接</button></div>
         </div>
         <div class="section" data-setting="mobile">
@@ -555,7 +555,11 @@
 <!-- 导入 -->
 <div class="scrim" id="scrim">
   <div class="sheet" role="dialog" aria-label="导入录音">
-    <div class="imp-head"><h2>导入</h2><div class="seg" id="impTab"><button data-itab="file" aria-pressed="true">音频 / 视频文件</button><button data-itab="link" aria-pressed="false">视频链接</button></div></div>
+    <div class="imp-head"><h2>导入</h2><div class="seg" id="impTab"><button data-itab="file" aria-pressed="true">音频 / 视频文件</button><button data-itab="link" aria-pressed="false">视频链接</button><button data-itab="history" aria-pressed="false">导入历史</button></div></div>
+    <div id="impHistory" hidden>
+      <input id="historySearch" class="inp" type="search" placeholder="搜索标题、文件名或链接">
+      <div id="historyRows"></div>
+    </div>
     <div class="vimport" id="impLink" hidden>
       <div class="label">视频链接：YouTube、B 站等，下载后转文字；外语会同时翻译成中文</div>
       <div class="row-inline"><input class="inp" id="vUrl" placeholder="粘贴视频链接，B 站的分享文案也可以直接粘贴" spellcheck="false"><button class="btn pri" id="vGo">读取</button></div>

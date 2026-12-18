@@ -106,13 +106,15 @@ def _diarize(audio, sents, num_speakers=None):
     return [labels[i] for i in range(n)], cent
 
 
-def _sensevoice_sentences(audio, language):
+def _sensevoice_sentences(audio, language, progress):
     """英文 / 粤语：VAD 切段后用 SenseVoice 识别（指定语种）。"""
     import models
     from live_asr import recognize
     segs = models.vad().generate(input=audio, disable_pbar=True)[0]["value"]
     out = []
-    for beg, end in segs:
+    for index, (beg, end) in enumerate(segs, 1):
+        if index == 1 or index == len(segs) or index % max(1, len(segs)//100) == 0:
+            progress(f"精校识别 {index}/{len(segs)}")
         for b in range(beg, end, 15000):                    # 长段切成 ≤15 秒
             e = min(end, b + 15000)
             text = recognize(audio[b * SR // 1000: e * SR // 1000], language)
@@ -137,6 +139,18 @@ def detect_language(audio):
     return max(votes, key=votes.get) if votes else "zh"
 
 
+def audio_ranges(audio):
+    """Cut near a quiet 200 ms window before each five-minute boundary."""
+    start = 0
+    step = SR // 5
+    while len(audio) - start > 310 * SR:
+        end = min(range(start + 290 * SR, start + 300 * SR, step),
+                  key=lambda i: np.mean(np.abs(audio[i:i+step]))) + step // 2
+        yield start, end
+        start = end
+    yield start, len(audio)
+
+
 def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, language="zh", asr_model=None):
     import models
     import asr_models
@@ -156,24 +170,34 @@ def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, l
         sents = asr_models.transcribe(audio, live_lang, progress)
     elif engine == "sensevoice":
         progress(f"精校识别中（音频 {fmt_time(len(audio) / SR)}）…")
-        sents = _sensevoice_sentences(audio, live_lang)
+        sents = _sensevoice_sentences(audio, live_lang, progress)
     else:
         model = models.offline_asr()
         progress(f"精校识别中（音频 {fmt_time(len(audio) / SR)}）…")
         # 识别和声纹都用原始音频：实测降噪会让识别和区分说话人变差
         raw = meeting_dir / "_asr_input.wav"
-        sf.write(str(raw), audio, SR, subtype="PCM_16")
         kw = {"input": str(raw), "batch_size_s": 300, "sentence_timestamp": True, "disable_pbar": True}
         hot = _hotwords()
         if hot:
             kw["hotword"] = hot
+        ranges = list(audio_ranges(audio))
+        sents = []
         try:
-            res = model.generate(**kw)
+            for index, (start, end) in enumerate(ranges, 1):
+                progress(f"精校识别 {index}/{len(ranges)}")
+                sf.write(str(raw), audio[start:end], SR, subtype="PCM_16")
+                res = model.generate(**kw)
+                if not res:
+                    raise RuntimeError(f"第 {index} 段没有返回识别结果")
+                offset = start * 1000 // SR
+                for row in split_on_pauses(res[0].get("sentence_info") or []):
+                    if row["text"].strip():
+                        sents.append(dict(text=row["text"], start=row["start"]+offset, end=row["end"]+offset))
         finally:
             raw.unlink(missing_ok=True)
-        sents = [s for s in (res[0].get("sentence_info", []) if res else []) if s["text"].strip()]
-        sents = split_on_pauses(sents)
 
+    if not sents:
+        raise RuntimeError("未识别到语音，请检查录音或识别语言")
     progress("降噪…")
     # 回放 / 导出用降噪后的音频（去掉电流声、嗡嗡声）
     sf.write(str(meeting_dir / MONO_NAME), denoise.denoise_file(audio, strength=3.0), SR, subtype="PCM_16")

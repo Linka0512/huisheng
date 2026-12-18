@@ -138,22 +138,27 @@ def _archive_body(data, meta):
     return "\n".join(lines).strip()
 
 
-def archive_meeting(d, data, meta):
+def archive_meeting(d, data, meta, *, markdown=None):
     with _lock:
         config = connection()
         if not config["path"]:
             return ""
         root = _root(config["path"])
-        ident = _digest(d.name)[:12]
+        full = markdown is not None
+        ident = _digest(("minutes:" if full else "") + d.name)[:12]
         folder = _child(root, config["folder"])
-        filename = meta["created"][:10] + " " + _name(meta["title"]) + " " + ident + ".md"
+        filename = meta["created"][:10] + " " + _name(meta["title"]) + (" 纪要 " if full else " ") + ident + ".md"
         path = _child(root, config["folder"] + "/" + filename)
         previous = d / "archive.json"
-        if previous.exists():
+        if full and folder.is_dir():
+            existing = next(folder.glob("* 纪要 " + ident + ".md"), None)
+            if existing:
+                path = _child(root, existing.relative_to(root).as_posix())
+        elif not full and previous.exists():
             old = json.loads(previous.read_text("utf-8")).get("vault_path")
             if old and _child(root, old).is_file():
                 path = _child(root, old)
-        body = _archive_body(data, meta)
+        body = markdown.strip() if full else _archive_body(data, meta)
         marker = "<!-- huisheng:" + ident + ":"
         end = "<!-- /huisheng:" + ident + " -->"
         block = marker + _digest(body) + " -->\n" + body + "\n" + end
@@ -170,7 +175,7 @@ def archive_meeting(d, data, meta):
                 old_text = source.decode("utf-8").replace("\r\n", "\n")
                 found = re.search(re.escape(marker) + r"([0-9a-f]{64}) -->\n(.*?)\n" + re.escape(end), old_text, re.S)
                 if not found or _digest(found[2]) != found[1]:
-                    raise HTTPException(409, "Obsidian 中的归档正文已修改，未覆盖。请先移走原文件再归档。")
+                    raise HTTPException(409, "Obsidian 中的正文已修改，未覆盖。请先移走原文件再导出。")
                 updated = old_text[:found.start()] + block + old_text[found.end():]
                 if updated != old_text:
                     draft = path.with_suffix("." + uuid.uuid4().hex + ".tmp")

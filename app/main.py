@@ -180,7 +180,7 @@ def main():
         # 关窗时若仍在录音：保存录音并完成实时转写，下次启动可在会议里“重新整理”
         if server.rec:
             s = server.stop_recording()
-            if s:
+            if s and s.live:
                 s.live.close()
 
 

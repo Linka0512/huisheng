@@ -26,6 +26,11 @@
 #personPortrait details{border-bottom:1px solid var(--line);padding-block:9px}
 #personPortrait summary{cursor:pointer;line-height:1.6;font-size:14px;color:var(--fg2)}
 #personPortrait summary:hover{color:var(--mint)}
+.trait{display:inline-grid;width:calc(100% - 26px);grid-template-columns:minmax(85px,1fr) minmax(42px,3fr) auto;align-items:center;gap:8px}
+.trait meter{width:100%;height:14px}
+.trait meter::-webkit-meter-bar{background:var(--panel3);border:none}
+.trait meter::-webkit-meter-optimum-value{background:var(--mint)}
+.trait span{font-variant-numeric:tabular-nums;white-space:nowrap}
 #personPortrait details details{margin-left:12px;border-bottom:0}
 #personPortrait header{flex-wrap:wrap}
 .pp-source{margin-top:8px;font-size:13px;color:var(--fg2);line-height:1.6}

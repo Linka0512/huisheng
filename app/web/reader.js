@@ -109,6 +109,19 @@ SOFTWARE.
       const bar=document.createElement("div");
       bar.className="keep-tools";
       if(d.archive)bar.innerHTML='<button id="keepBrief" class="btn gh sm">返回归档</button>';
+      bar.insertAdjacentHTML("beforeend",'<button id="saveObsidian" class="btn sec sm">导出到 Obsidian</button>');
+      $("#saveObsidian",bar).onclick=async e=>{
+        const button=e.currentTarget;
+        button.disabled=true;
+        try{
+          if(!(await api("/api/vault")).path){
+            go("settings");selectSettingsPanel("vault");toast("请先连接 Obsidian 知识库");return;
+          }
+          const saved=await api("/api/meetings/"+encodeURIComponent(d.id)+"/obsidian",
+            {method:"POST",body:{revision:d.minutes_revision}});
+          toast("纪要已保存 · "+saved.path);
+        }finally{button.disabled=false}
+      };
       bar.insertAdjacentHTML("beforeend",'<button id="keepEdit" class="btn sec sm">'+icon("Bookmark")+'标注归档</button>');
       const settings=$(".reading-options",box);
       $("#dbody").prepend(bar);

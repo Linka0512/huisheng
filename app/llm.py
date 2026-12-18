@@ -271,10 +271,11 @@ def call(p, system, messages, schema=None, max_tokens=16000, purpose="", meeting
                        + skill["instructions"])
     t0 = time.time()
     try:
+        bounded = purpose in ("校对", "纪要", "纪要分段")
         if p["protocol"] == "anthropic":
-            out, u = _claude(p, system, messages, schema, max_tokens, cache, proofreading=purpose == "校对")
+            out, u = _claude(p, system, messages, schema, max_tokens, cache, proofreading=bounded)
         else:
-            out, u = _openai(p, system, messages, schema, max_tokens, proofreading=purpose == "校对")
+            out, u = _openai(p, system, messages, schema, max_tokens, proofreading=bounded)
     except LLMError:
         raise
     except Exception as e:  # noqa: BLE001

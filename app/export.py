@@ -178,6 +178,10 @@ def _finding_rows(data, scope, timestamp):
 def markdown(d, scope=None):
     mins, meta, result, people = _load(d, scope)
     x = mins["data"]
+    if scope is None and x.get("todos"):
+        import reading
+        for todo, state in zip(x["todos"], reading.progress(Path(d), x["todos"])):
+            todo["done"] = state["done"]
 
     def t(sec):
         if not _include(scope, "times"):

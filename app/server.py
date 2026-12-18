@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shutil
+import hashlib
 import sys
 import threading
 import time
@@ -161,7 +162,7 @@ def meeting_summary(d):
         "source": meta.get("source", "record"), "site": meta.get("site", ""),
         "duration": (result or {}).get("duration") or meta.get("duration"),
         "status": status, "stage": j["stage"] if j and status == "processing" else None,
-        "archived": (d / "archive.json").exists(),
+        "archived": bool(meta.get("archived")) or (d / "archive.json").exists(),
         "needs": len(needs_naming(result)) if result and kind_of(meta) == "meeting" else 0, "people": people,
         "kind": kind_of(meta), "screen": bool(meta.get("video_map")), "favorite": d.parent == FAVORITES_DIR, "event": meta.get("event_id", ""),
         "tags": meta.get("tags", []), "category": meta.get("category", ""),
@@ -196,7 +197,7 @@ def preload():
     try:
         import models
         db = models.VoiceprintDB()
-        # 录音按钮只依赖 VAD 和实时识别模型。声纹、标点和离线整理模型
+        # 实时字幕只依赖 VAD 和实时识别模型。声纹、标点和离线整理模型
         # 体积较大，延后到后台加载，避免启动窗口长时间停在“加载中”。
         models.vad(); models.live_asr()
         state.update(models="ready", device="GPU" if "cuda" in models.DEVICE else "CPU")
@@ -300,7 +301,7 @@ def public_rec():
     if not rec:
         return None
     return {"id": rec.id, "title": rec.title, "elapsed": rec.recorder.elapsed if rec.recorder else 0,
-            "finals": rec.finals, "partial": rec.partial, "marks": rec.marks,
+            "finals": rec.finals, "partial": rec.partial, "marks": rec.marks, "captions": bool(rec.live),
             "paused": bool(rec.recorder and rec.recorder.paused), "screen": bool(rec.screen)}
 
 
@@ -387,8 +388,6 @@ def devices():
 @app.post("/api/record/start")
 def record_start(body: dict = Body(...)):
     global rec
-    if state["models"] != "ready":
-        raise HTTPException(409, "模型还在加载，请稍等")
     with lock:
         if rec:
             raise HTTPException(409, "已经在录音了")
@@ -398,7 +397,6 @@ def record_start(body: dict = Body(...)):
         if mic is None and sysd is None:
             raise HTTPException(400, "至少选择一个声音来源")
         remember_mic(mic)
-        from live_asr import LiveTranscriber
         title = safe_name(body.get("title"), "未命名会议")
         d = new_meeting_dir(title)
         ev = None
@@ -415,7 +413,8 @@ def record_start(body: dict = Body(...)):
             s.partial = p
             hub.emit({"type": "partial", "id": s.id, "partial": p})
 
-        tr_on = bool(body.get("translate")) and lang in FOREIGN and active_provider()
+        captions = state["models"] == "ready" and db is not None
+        tr_on = captions and bool(body.get("translate")) and lang in FOREIGN and active_provider()
         if tr_on:
             import translate
 
@@ -449,9 +448,11 @@ def record_start(body: dict = Body(...)):
                     fh.write(f"[{mm:02d}:{ss:02d}] {f['speaker']}：{f['text']}\n\n")
             hub.emit({"type": "merge", "id": s.id, "from": old, "to": new})
 
-        s.live = LiveTranscriber(db, on_partial, on_final, language=LANGUAGES[lang][0],
-                                 max_speakers=int(n) if n else None, on_merge=on_merge)
-        s.recorder = Recorder(d / "audio.wav", mic, sysd, on_audio=s.live.feed)
+        if captions:
+            from live_asr import LiveTranscriber
+            s.live = LiveTranscriber(db, on_partial, on_final, language=LANGUAGES[lang][0],
+                                     max_speakers=int(n) if n else None, on_merge=on_merge)
+        s.recorder = Recorder(d / "audio.wav", mic, sysd, on_audio=s.live.feed if s.live else None)
         try:
             if body.get("screen") is not None:
                 import screen
@@ -469,7 +470,10 @@ def record_start(body: dict = Body(...)):
                 s.screen.anchor(0)
                 write_meta(d, video_map=s.screen.anchors, screen_name=mon["name"])
         except Exception as e:  # noqa: BLE001
-            s.live.close()
+            if s.live:
+                s.live.close()
+            if s.tr:
+                s.tr.close()
             if s.screen:
                 s.screen.stop()
             try:
@@ -500,7 +504,8 @@ def stop_recording():
         threading.Thread(target=s.screen.stop, daemon=True).start()
 
     def finish():
-        s.live.close()
+        if s.live:
+            s.live.close()
         if s.tr:
             s.tr.close()
             time.sleep(3)          # 等最后几句翻译回来，再写进实时字幕记录
@@ -627,8 +632,6 @@ def toggle_note(source="button", mic=None):
             hub.emit({"type": "note", "id": nid, "status": "queued"})
             hub.emit({"type": "state", "state": public_state()})
             return {"recording": False, "id": nid}
-        if state["models"] != "ready":
-            raise HTTPException(409, "识别模型还在加载，请稍等")
         mic = mic if mic is not None else note_mic()
         if mic is None:
             raise HTTPException(400, "没有找到麦克风")
@@ -733,30 +736,86 @@ def note_audio(nid: str):
 
 
 # ================================================================ 手机传录音
-def receive_file(target, filename, path):
-    """手机或电脑导入的一个文件：会议录音进整理队列，想法进想法队列。"""
-    import models
+import_lock = threading.RLock()
+
+
+def file_digest(stream):
+    digest = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def existing_import(target, digest, size):
+    if target == "note":
+        import notes
+        return next((x["id"] for x in notes.load() if x.get("source_hash") == digest), None)
+    for d in all_meeting_dirs():
+        meta = read_meta(d)
+        if kind_of(meta) != target or meta.get("source") not in ("import", "phone"):
+            continue
+        key = meta.get("source_hash")
+        if not key:
+            # Legacy imports still have the original file. Only hash size matches.
+            src = next(d.glob("source.*"), None)
+            if src and src.stat().st_size == size:
+                with src.open("rb") as stream:
+                    key = file_digest(stream)
+        if key == digest:
+            return d.name
+
+
+def receive_file(target, filename, path, origin="phone", language=""):
     import notes
     path = Path(path)
-    if target == "note":
+    with path.open("rb") as stream:
+        digest = file_digest(stream)
+    with import_lock:
+        old = existing_import(target, digest, path.stat().st_size)
+        if old:
+            if target != "note":
+                folder = mdir(old)
+                source = next(folder.glob("source.*"), None)
+                if not source:
+                    source = folder / ("source" + (path.suffix.lower() or ".bin"))
+                    shutil.copyfile(path, source)
+                if meeting_summary(folder)["status"] in ("failed", "unprocessed"):
+                    write_meta(folder, error=None)
+                    enqueue(old, source)
+                    hub.emit({"type":"meetings"})
+                    return {"type":target, "id":old, "retried":True}
+            return {"type": target, "id": old, "duplicate": True}
+        if target == "note":
+            try:
+                it = notes.import_file(path, origin)
+            except Exception as error:
+                raise HTTPException(400, f"「{filename}」不是能识别的音频") from error
+            notes.update(it["id"], title=Path(filename).stem[:24], original=filename, source_hash=digest)
+            note_q.put(it["id"])
+            hub.emit({"type": "note", "id": it["id"], "status": "queued"})
+            return {"type": "note", "id": it["id"]}
+        stem = safe_name(Path(filename).stem, "录音")
+        d = new_meeting_dir(stem)
+        dst = d / f"source{path.suffix.lower() or '.bin'}"
         try:
-            it = notes.import_file(path, "phone")
-        except Exception:  # noqa: BLE001
-            raise HTTPException(400, f"「{filename}」不是能识别的音频")
-        notes.update(it["id"], title=Path(filename).stem[:24])
-        note_q.put(it["id"])
-        hub.emit({"type": "note", "id": it["id"], "status": "queued"})
-        return {"type": "note", "id": it["id"]}
-    stem = safe_name(Path(filename).stem, "手机录音")
-    d = new_meeting_dir(stem)
-    dst = d / f"source{path.suffix.lower() or '.bin'}"
-    shutil.copyfile(path, dst)
-    write_meta(d, title=stem, created=dt.datetime.now().isoformat(timespec="seconds"),
-               source="phone", original=filename, language=load_settings()["language"])
-    enqueue(d.name, dst)
+            shutil.copyfile(path, dst)
+            lang = language if language == "auto" or language in LANGUAGES else load_settings()["language"]
+            write_meta(d, title=stem, created=dt.datetime.now().isoformat(timespec="seconds"),
+                       source=origin, original=filename, source_hash=digest, language=lang, kind=target)
+            if target == "video" and dst.suffix in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+                vid = d / ("video" + (dst.suffix if dst.suffix in (".webm", ".mkv") else ".mp4"))
+                try:
+                    os.link(dst, vid)
+                except OSError:
+                    shutil.copyfile(dst, vid)
+        except Exception:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        enqueue(d.name, dst)
     hub.emit({"type": "meetings"})
-    hub.emit({"type": "received", "title": stem})
-    return {"type": "meeting", "id": d.name}
+    if origin == "phone":
+        hub.emit({"type": "received", "title": stem})
+    return {"type": target, "id": d.name}
 
 
 def mobile_info():
@@ -824,36 +883,42 @@ def reset_mobile():
 @app.post("/api/import")
 def import_files(files: list[UploadFile] = File(...), target: str = "meeting", language: str = ""):
     import tempfile
-    if target == "note":
-        out = []
-        for f in files:
-            tmp = Path(tempfile.mkdtemp()) / f"in{Path(f.filename or '').suffix.lower() or '.bin'}"
-            with open(tmp, "wb") as fh:
-                shutil.copyfileobj(f.file, fh)
-            try:
-                out.append(receive_file("note", f.filename or "录音", tmp)["id"])
-            finally:
-                shutil.rmtree(tmp.parent, ignore_errors=True)
-        return {"ids": out}
-    ids = []
+    if target not in ("meeting", "video", "note"):
+        raise HTTPException(400, "未知的导入类型")
+    ids, duplicates = [], []
     for f in files:
-        stem = safe_name(Path(f.filename or "录音").stem, "录音")
-        d = new_meeting_dir(stem)
-        dst = d / f"source{Path(f.filename or '').suffix.lower() or '.bin'}"
-        with open(dst, "wb") as out:
-            shutil.copyfileobj(f.file, out)
-        lang = language if language == "auto" or language in LANGUAGES else load_settings()["language"]
-        write_meta(d, title=stem, created=dt.datetime.now().isoformat(timespec="seconds"), source="import",
-                   original=f.filename, language=lang, kind="video" if target == "video" else "meeting")
-        if target == "video" and dst.suffix in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
-            try:                       # 视频文件：留一份能在界面里播放的
-                os.link(dst, d / f"video{dst.suffix if dst.suffix in ('.mp4', '.webm', '.mkv') else '.mp4'}")
-            except OSError:
-                shutil.copyfile(dst, d / "video.mp4")
-        enqueue(d.name, dst)
-        ids.append(d.name)
-    hub.emit({"type": "meetings"})
-    return {"ids": ids}
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder) / ("in" + (Path(f.filename or "").suffix.lower() or ".bin"))
+            with tmp.open("wb") as out:
+                shutil.copyfileobj(f.file, out)
+            result = receive_file(target, f.filename or "录音", tmp, "import", language)
+            (duplicates if result.get("duplicate") else ids).append(result["id"])
+    return {"ids": ids, "duplicates": duplicates}
+
+
+@app.get("/api/import/history")
+def import_history():
+    import notes
+    rows = []
+    for d in all_meeting_dirs():
+        meta = read_meta(d)
+        if meta.get("source") not in ("import", "phone", "video"):
+            continue
+        j = job_for(d.name) or {}
+        ai = ai_jobs.get(d.name, {})
+        status = j.get("status") or ("error" if meta.get("error") else
+                                     "done" if (d / "result.json").exists() else "unprocessed")
+        stage = j.get("stage", "")
+        if ai.get("status") in ("running", "error"):
+            status, stage = ai["status"], ai.get("error") or ai["stage"]
+        rows.append(dict(id=d.name, title=meta["title"], created=meta["created"], status=status,
+                         stage=stage, original=meta.get("original") or meta.get("video_url", ""),
+                         kind="video" if kind_of(meta) == "video" else "meet"))
+    for n in notes.load():
+        if n.get("source") in ("phone", "import"):
+            rows.append(dict(id=n["id"], title=n.get("title") or "短语音", created=n["created"],
+                             status=n["status"], original=n.get("original", ""), kind="notes"))
+    return sorted(rows, key=lambda r: r["created"], reverse=True)
 
 
 # ================================================================ 会议
@@ -900,7 +965,7 @@ def reading_home():
         jobs = {k: dict(v) for k, v in ai_jobs.items()}
     for d, item in reader_items():
         meta = read_meta(d)
-        if not (d / "archive.json").exists():
+        if not meta.get("archived") and not (d / "archive.json").exists():
             recent.append(item)
         job = jobs.get(d.name, {})
         if job.get("status") in ("error", "running") or meta.get("error"):
@@ -924,14 +989,35 @@ def archive_meeting(mid: str, body: dict = Body(...)):
     meta = read_meta(d)
     if kind_of(meta) != "meeting":
         raise HTTPException(400, "请选择会议")
+    if body.get("local") is True:
+        write_meta(d, archived=True)
+        return {"archived": True}
     return meeting_archive.archive(d, meta, body.get("revision"), body.get("selected"))
+
+
+@app.post("/api/meetings/{mid}/obsidian")
+def export_obsidian(mid: str, body: dict = Body(...)):
+    import minutes
+    import vault
+    import export
+    d = mdir(mid)
+    with minutes.revision_lock:
+        item = minutes.load(d)
+        if not item or minutes.revision_id(item) != body.get("revision"):
+            raise HTTPException(409, "纪要已更新，请刷新后导出")
+        path = vault.archive_meeting(d, {}, read_meta(d), markdown=export.markdown(d))
+        if not path:
+            raise HTTPException(409, "请先连接 Obsidian 知识库")
+        return {"path": path}
 
 
 @app.delete("/api/meetings/{mid}/archive")
 def reopen_meeting(mid: str):
     import minutes
     with minutes.revision_lock:
-        (mdir(mid) / "archive.json").unlink(missing_ok=True)
+        d = mdir(mid)
+        write_meta(d, archived=False)
+        (d / "archive.json").unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -1629,7 +1715,7 @@ def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False, feedbac
                 msg.append(f"翻译了 {n} 句")
             if do_minutes:
                 stage("按反馈修订纪要" if feedback else "生成纪要", "minutes")
-                m = minutes.generate(d, p, words, feedback=feedback)
+                m = minutes.generate(d, p, words, feedback=feedback, progress=stage)
                 marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
                 offline.save_marks(d, marks + minutes.to_marks(m))
                 renamed = apply_meeting_info(d, m["data"])
@@ -2062,11 +2148,15 @@ def video_import(body: dict = Body(...)):
     lang = body.get("language") or "auto"
     if lang != "auto" and lang not in LANGUAGES:
         raise HTTPException(400, "不支持的语言")
-    d = new_meeting_dir(info["title"])
-    write_meta(d, title=safe_name(info["title"], "视频"), created=dt.datetime.now().isoformat(timespec="seconds"),
-               source="video", site=info.get("site", ""), video_url=info["url"], uploader=info.get("uploader", ""),
-               thumbnail=info.get("thumbnail", ""), language=lang,
-               num_speakers=int(body["num_speakers"]) if body.get("num_speakers") else None)
+    with import_lock:
+        for existing in all_meeting_dirs():
+            if read_meta(existing).get("video_url") == info["url"]:
+                return {"id": existing.name, "duplicate": True}
+        d = new_meeting_dir(info["title"])
+        write_meta(d, title=safe_name(info["title"], "视频"), created=dt.datetime.now().isoformat(timespec="seconds"),
+                   source="video", site=info.get("site", ""), video_url=info["url"], uploader=info.get("uploader", ""),
+                   thumbnail=info.get("thumbnail", ""), language=lang,
+                   num_speakers=int(body["num_speakers"]) if body.get("num_speakers") else None)
     video.save_info(d, info)
     start_download(d.name, info["url"])
     hub.emit({"type": "meetings"})

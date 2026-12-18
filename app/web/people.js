@@ -185,17 +185,26 @@ window.People = (() => {
     const focus=latest?'<div class="pp-source">AI 纪要 · '+source(latest)+'</div>'+reading(latest):
       '<p>还没有能对上本人原话的纪要观点。</p>'+
       (recentMeeting?'<button class="btn sec sm" data-open-meeting>查看最近会议的发言人分析</button>':"");
-    const descriptions={
-      "确认与核对":"确认细节","表达保留":"表达顾虑","举例说明":"举例说明",
-      "提建议":"提出建议","明确跟进":"谈到后续行动","提问":"疑问表达"
+    const traits={
+      "确认与核对":["重视准确","会主动核对细节，确认彼此理解一致"],
+      "表达保留":["审慎","会说出顾虑，指出还需要验证的地方"],
+      "举例说明":["偏好具体说明","会用案例解释抽象的想法"],
+      "提建议":["主动提议","会提出可供讨论的方案"],
+      "明确跟进":["倾向推进","会谈到接下来自己要做的事"],
+      "提问":["主动探询","会用问题展开讨论"]
     };
-    // Prefer a specific example over a generic question marker such as “是否”.
-    const repeat=patterns.find(p=>p.coverage>=2&&p.label!=="提问")||patterns.find(p=>p.coverage>=2);
+    const repeated=patterns.filter(p=>p.coverage>=2&&traits[p.label]);
     const sample=meetings[0].sample;
-    const observed=repeat?'<h4>多次出现的说法</h4>'+
-      '<p>'+repeat.coverage+' 场记录里都有与“'+esc(descriptions[repeat.label]||repeat.label)+'”相关的用词。</p>'+
-      quote(repeat.evidence[0])+fold("对照其他场次的原话",repeat.evidence.slice(1).map(e=>quote(e)).join("")):
-      !latest&&sample?'<h4>最近的发言</h4>'+quote(sample,meetings[0]):"";
+    const chart=repeated.map(p=>{
+      const [label,description]=traits[p.label];
+      return fold('<div class="trait"><b>'+label+'</b><meter min="0" max="'+meetings.length+'" value="'+p.coverage+'"></meter>'+
+        '<span>'+p.coverage+' / '+meetings.length+' 场</span></div>',
+        '<p>'+description+'。</p>'+p.evidence.map(e=>quote(e)).join(""));
+    }).join("");
+    const observed='<h4>性格倾向与沟通习惯</h4>'+(chart?
+      '<p class="sel">'+esc(name)+' 在讨论中'+repeated.slice(0,2).map(p=>traits[p.label][1]).join("，也")+'。</p>'+
+      '<small>按发言用词估计。条形表示出现相关说法的场次，不能衡量性格强弱。</small>'+chart:
+      '<p>还没有在两场以上重复出现的表达，暂不推测性格。</p>'+(!latest&&sample?quote(sample,meetings[0]):""));
     function example(x){
       return '<details><summary>'+esc(x.label)+' <span>'+x.coverage+' 场 · '+x.count+' 句</span></summary>'+x.evidence.map(e=>quote(e)).join("")+'</details>';
     }
