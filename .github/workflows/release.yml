@@ -9,8 +9,11 @@ on:
       platform:
         description: 要验证的平台
         type: choice
-        options: [all, android, macos, windows]
+        options: [all, android, macos, windows, verify-apk]
         default: all
+      android_run:
+        description: 仅 verify-apk 需要填写已有 Android 构建的运行 ID
+        type: string
 permissions:
   contents: read
 jobs:
@@ -70,6 +73,29 @@ jobs:
           path: "*.apk"
           compression-level: 0
           if-no-files-found: error
+
+  apk-smoke:
+    needs: android
+    if: ${{ !cancelled() && (needs.android.result == 'success' || inputs.platform == 'verify-apk') }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: android
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.platform == 'verify-apk' && inputs.android_run || github.run_id }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 提取 APK 内的模型和词表，用系统合成的普通话验证离线推理
+        run: |
+          python -m pip install sherpa-onnx==1.13.2 numpy soundfile
+          python .github/scripts/apk_smoke.py
 
   macos-test:
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
@@ -134,7 +160,7 @@ jobs:
           path: out/*.exe
 
   release:
-    needs: [macos-app, macos-test, windows-setup, android]
+    needs: [macos-app, macos-test, windows-setup, android, apk-smoke]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
