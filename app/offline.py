@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-import models
 from offline_text import PARA_CHARS, join  # noqa: F401  (minutes 等也从这里取)
 from config import SR, HOTWORDS_FILE, OFFLINE_CLUSTER_TH
 
@@ -55,6 +54,7 @@ def split_on_pauses(sents, gap_ms=600):
 
 def _diarize(audio, sents, num_speakers=None):
     """按句提取声纹 -> 层次聚类 -> 短句就近归属。返回 (每句的簇编号, {簇: 质心})。"""
+    import models
     from scipy.cluster.hierarchy import fcluster, linkage
     n = len(sents)
     durs = [(s["end"] - s["start"]) / 1000 for s in sents]
@@ -108,6 +108,7 @@ def _diarize(audio, sents, num_speakers=None):
 
 def _sensevoice_sentences(audio, language):
     """英文 / 粤语：VAD 切段后用 SenseVoice 识别（指定语种）。"""
+    import models
     from live_asr import recognize
     segs = models.vad().generate(input=audio, disable_pbar=True)[0]["value"]
     out = []
@@ -122,6 +123,7 @@ def _sensevoice_sentences(audio, language):
 
 def detect_language(audio):
     """自动判断语种：取几段有人说话的地方让 SenseVoice 判断，投票。返回 LANGUAGES 里的键。"""
+    import models
     segs = models.vad().generate(input=audio[: SR * 600], disable_pbar=True)[0]["value"]
     segs = sorted(segs, key=lambda x: x[0] - x[1])[:8]          # 最长的几段
     votes = {}
@@ -135,7 +137,9 @@ def detect_language(audio):
     return max(votes, key=votes.get) if votes else "zh"
 
 
-def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, language="zh"):
+def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, language="zh", asr_model=None):
+    import models
+    import asr_models
     from config import LANGUAGES
     import denoise
     meeting_dir = Path(meeting_dir)
@@ -147,7 +151,10 @@ def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, l
     live_lang, engine = LANGUAGES.get(language, LANGUAGES["zh"])
 
     progress("加载精校模型…")
-    if engine == "sensevoice":
+    if (asr_model or asr_models.selected()) == asr_models.WHISPER:
+        engine = asr_models.WHISPER
+        sents = asr_models.transcribe(audio, live_lang, progress)
+    elif engine == "sensevoice":
         progress(f"精校识别中（音频 {fmt_time(len(audio) / SR)}）…")
         sents = _sensevoice_sentences(audio, live_lang)
     else:
@@ -212,6 +219,7 @@ def transcribe(audio_path, meeting_dir, db, progress=print, num_speakers=None, l
         "audio": MONO_NAME,
         "duration": len(audio) / SR,
         "language": language,
+        "asr_model": engine,
         "speakers": speakers,
         "sentences": [{"spk": remap[l], "start": s["start"] / 1000, "end": s["end"] / 1000,
                        "text": s["text"]} for s, l in zip(sents, labels)],
@@ -277,8 +285,8 @@ def write_outputs(meeting_dir):
     if mins:                       # 有纪要时，决定/待办/问题已写在纪要里，“重点”只列手动标的
         marks = [m for m in marks if m.get("source") != "ai"]
         md += ["## 会议纪要" if not mins.get("key_points") else "## 视频笔记", "", mins["summary"], ""]
-        for title, items, line in _minutes_sections(mins):
-            md += [f"### {title}", ""] + [f"- {line(x)} `{fmt_time(x['start_sec'])}`" for x in items] + [""]
+        for section, items, line in _minutes_sections(mins):
+            md += [f"### {section}", ""] + [f"- {line(x)} `{fmt_time(x['start_sec'])}`" for x in items] + [""]
         if not marks:
             md += ["## 全文", ""]
     if marks:
@@ -314,7 +322,8 @@ def write_outputs(meeting_dir):
         doc.add_paragraph(f"时长：{fmt_time(result['duration'])}    发言人：{'、'.join(labels)}")
         if mins:
             doc.add_heading("会议纪要", level=2)
-            doc.add_paragraph(mins["summary"])
+            from summary_format import write_word
+            write_word(doc, mins["summary"])
             for title, items, line in _minutes_sections(mins):
                 doc.add_heading(title, level=3)
                 for x in items:
@@ -377,30 +386,23 @@ def name_speakers(meeting_dir, names, db, skip=()):
 
 # ---------------------------------------------------------------- 重点
 MARK_RULES = [   # (类别, 正则)。规则只是“建议”，由用户采纳或忽略
-    ("决定", r"(决定|定下来|就这么定|就这样定|确定了|那就按|结论是|拍板|同意这个|就用这个方案)"),
-    ("待办", r"(负责|跟进|下一步|待办|你来(做|弄|跟|负责|处理)|我来(做|弄|跟|负责|处理)|安排一下|截止|之前(完成|给到|发给|弄好|搞定)|deadline|DDL|ddl|"
+    ("决定", r"(最终决定|一致同意|我们决定|会议决定|确定采用|决定采用|就这么定|那就按|结论是|就用这个方案)"),
+    ("待办", r"((负责|跟进|下一步|待办)([^。！？\n]{0,16})(完成|给到|发给|交付|提交|处理|跟进|安排|截止|弄好|搞定)|你来(做|弄|跟|负责|处理)|我来(做|弄|跟|负责|处理)|安排一下|截止|之前(完成|给到|发给|弄好|搞定)|deadline|DDL|ddl|"
              r"(明天|后天|下周[一二三四五六日天]?|周[一二三四五六日天]|月底|这周)之?前?(要|把|给|发|交|完成|弄好|搞定|出))"),
-    ("问题", r"(风险|问题是|卡在|卡住|搞不定|有问题|担心|不太行|做不了|来不及|有个坑|隐患|阻塞)"),
+    ("问题", r"(主要风险是|目前卡在|仍然缺少|仍未解决|导致.{2,16}(无法|延期)|无法按期交付)"),
 ]
 
 
 def suggest_marks(sentences):
-    import re as _re
     out = []
-    for i, s in enumerate(sentences):
-        t = s["text"]
-        if len(t) < 8:
+    for s in sentences:
+        t = s["text"].strip()
+        if len(t) < 8 or t.endswith(("？", "?", "吗", "吗。")):
             continue
         for kind, pat in MARK_RULES:
-            if _re.search(pat, t):
-                # 识别出的句子常是半句话：把同一个人接着说的几句连起来，读得懂上下文
-                text, end, j = t, s["end"], i + 1
-                while j < len(sentences) and len(text) < 60 and sentences[j]["spk"] == s["spk"]:
-                    text += sentences[j]["text"]
-                    end = sentences[j]["end"]
-                    j += 1
-                out.append({"start": round(s["start"], 2), "end": round(end, 2), "kind": kind,
-                            "text": text, "status": "suggested"})
+            if re.search(pat, t):
+                out.append({"start": round(s["start"], 2), "end": round(s["end"], 2), "kind": kind,
+                            "text": t, "status": "suggested"})
                 break
     return out
 

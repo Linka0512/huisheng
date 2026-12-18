@@ -1,0 +1,17 @@
+.insight-heading,.meeting-findings header{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+#detail .meeting-findings header h3{margin-block:0}
+.meeting-findings article{padding:14px 0;border-bottom:1px solid var(--line);line-height:1.8;font-size:15px;overflow-wrap:anywhere}
+.meeting-findings h4{font-size:16px;margin:0 0 5px;color:var(--fg)}
+.meeting-findings dl,.speaker-reading dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;line-height:1.8;margin:8px 0;font-size:14px}
+.meeting-findings dt,.speaker-reading dt{color:var(--fg3);font-weight:600}
+.meeting-findings dd,.speaker-reading dd{margin:0;overflow-wrap:anywhere}
+.insight-evidence summary{cursor:pointer;color:var(--mint);font-size:13px;width:fit-content}
+.insight-evidence button{display:flex;gap:10px;text-align:left;line-height:1.75;padding:7px 0;font-size:14px;color:var(--fg2);overflow-wrap:anywhere}
+.insight-evidence button:hover{color:var(--mint)}
+.insight-evidence time{font:12px/2 var(--mono);white-space:nowrap;color:var(--mint)}
+.insight-heading{padding:6px 0 12px}
+.speaker-reading{border-bottom:1px solid var(--line);padding:4px 0 16px;margin-bottom:12px}
+.speaker-reading [data-portrait]{margin-top:8px;color:var(--mint);padding-left:0}
+#detail .prow:has(+.speaker-reading){display:flex;flex-wrap:wrap;gap:10px;border-bottom:none}
+#detail .prow .vp-name{margin-left:auto;flex-wrap:wrap;max-width:100%}
+#detail .prow .vp-name .inp{max-width:100%}

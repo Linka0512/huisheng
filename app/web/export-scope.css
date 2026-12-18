@@ -1,0 +1,10 @@
+dialog.export-scope{width:min(520px,94vw);max-height:92vh;overflow:auto}
+.export-scope[open]{display:grid;gap:14px}
+.export-scope .seg{justify-self:start;flex-wrap:wrap}
+.export-scope .scope-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(182px,100%),1fr));gap:10px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.export-scope label,.export-scope .scope-head,.export-scope footer{display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer}
+.export-scope .scope-head,.export-scope>label{justify-content:space-between}
+.export-scope input{accent-color:var(--mint);width:16px;height:16px;flex-shrink:0}
+.export-scope select{width:min(65%,240px)}
+.export-scope p{color:var(--red);overflow-wrap:anywhere}
+.export-scope footer{justify-content:flex-end}

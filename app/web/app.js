@@ -13,6 +13,7 @@ const S = {
 
 /* ---------------- 工具 ---------------- */
 async function api(path, opts = {}) {
+  if (opts.method && !path.startsWith("/api/skills") && typeof waitSkillWrites === "function") await waitSkillWrites();
   const o = {...opts};
   if (o.body && !(o.body instanceof FormData)) { o.headers = {"Content-Type": "application/json"}; o.body = JSON.stringify(o.body); }
   const r = await fetch(path, o);
@@ -41,36 +42,61 @@ function dayLabel(iso) {
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日 周${WEEK[d.getDay()]}`;
 }
 const hm = iso => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
-const grad = i => `linear-gradient(135deg,var(--g${i % 6}a),var(--g${i % 6}b))`;
-function initial(name) { const m = /^说话人\s*(\d+)$/.exec(name || ""); return m ? m[1] : (name || "?")[0]; }
+const FACE_COUNT = 40;
+const profileFaces = new Map();
+function faceIndex(name) {
+  if (profileFaces.has(name)) return profileFaces.get(name);
+  let hash = 0;
+  for (const ch of name) hash = (Math.imul(hash, 31) + ch.codePointAt(0)) >>> 0;
+  return hash % FACE_COUNT;
+}
+function facePosition(index) {
+  return (index % 5) * 25 + "% " + Math.floor(index / 5) * 100 / 7 + "%";
+}
 function avatar(name, i, cls = "") {
-  if (i == null) return `<span class="av unknown ${cls}">?</span>`;
-  return `<span class="av ${cls}" style="background:${grad(i)}">${esc(initial(name))}</span>`;
+  if (i == null || !name) return `<span class="av unknown ${cls}" aria-hidden="true">?</span>`;
+  return `<span class="av face ${cls}" aria-hidden="true" data-face-name="${esc(name)}" style="background-position:${facePosition(faceIndex(name))}"></span>`;
 }
 
 /* ---------------- 导航 ---------------- */
-function go(page) {
+function go(page, brainId) {
+  document.body.classList.remove("ws-dock");
+  $("#wsClose").hidden = true;
+  $("#wsDock").textContent = "并排画布";
+  sourceLookup?.abort();
   S.page = page;
-  $$(".nav[data-page]").forEach(n => n.setAttribute("aria-current", n.dataset.page === page));
+  $("#readSelection")?.setAttribute("hidden","");
+  if (page === "rec") window.Reader?.refreshHome().catch(()=>{});
+  $$(".nav[data-page]").forEach(n => n.setAttribute("aria-current", n.dataset.page === (["roundtable","brain","studio","vault"].includes(page) ? "notes" : page)));
   const recording = !!S.state.recording;
-  const map = {rec: recording ? "page-rec-live" : "page-rec-idle", meet: "page-meet", video: "page-meet", cal: "page-cal", notes: "page-notes", voice: "page-voice", settings: "page-settings"};
+  const map = {rec: recording ? "page-rec-live" : "page-rec-idle", meet: "page-meet", video: "page-meet", cal: "page-cal", notes: "page-notes", brain: "page-brain", roundtable: "page-roundtable", voice: "page-voice", settings: "page-settings"};
   if (page === "meet" || page === "video") {
     const lib = page === "meet" ? "meeting" : "video";
     if (S.lib !== lib) { S.lib = lib; S.selected = null; S.detail = null; $("#search").value = ""; }
     $("#search").placeholder = lib === "video" ? "搜视频标题、内容或标签" : "搜会议名、内容、发言人或标签";
   }
+  map.studio = "page-studio";
+  map.vault = "page-vault";
   $$(".page").forEach(p => p.classList.toggle("on", p.id === map[page]));
+  if (page === "studio") { localStorage.setItem("notesMode",page); return Studio.open(brainId); }
+  if (page === "vault") { localStorage.setItem("notesMode",page); return Vault.open(brainId); }
   if (page === "rec" && !recording && typeof renderRecLang === "function" && S.settings) renderRecLang();
   if (page === "rec" && !recording && typeof renderUpNext === "function") renderUpNext();
   if (page === "rec" && recording) requestAnimationFrame(() => { sizeLanes(); drawLanes(); });
   if (page === "meet" || page === "video") loadMeetings();
   if (page === "cal") loadCal();
+  if (page === "brain") {
+    localStorage.setItem("notesMode", "brain");
+    return openBrain(brainId || B.sid).catch(err => toast(err.message, true));
+  }
+  if (page === "notes") localStorage.setItem("notesMode", "notes");
+  if (page === "roundtable") { localStorage.setItem("notesMode", page); return openRoundtable(brainId).catch(e => toast(e.message, true)); }
   if (typeof syncVideo === "function") syncVideo();
   if (page === "voice") loadVoiceprints();
   if (page === "notes") loadNotes();
-  if (page === "settings") loadSettings();
+  if (page === "settings") { loadSettings(); if (!$("#settings-vault").hidden) Vault.settings(); }
 }
-$$(".nav[data-page]").forEach(n => n.addEventListener("click", () => go(n.dataset.page)));
+$$(".nav[data-page]").forEach(n => n.addEventListener("click", () => go(n.dataset.page === "notes" && ["roundtable","brain","studio","vault"].includes(localStorage.getItem("notesMode")) ? localStorage.getItem("notesMode") : n.dataset.page)));
 
 $("#theme").onclick = () => {
   const h = document.documentElement;
@@ -107,6 +133,7 @@ function renderStatus() {
 /* ---------------- WebSocket ---------------- */
 function connect() {
   const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => { if (S.selected) loadDetail(S.selected, true); };
   ws.onmessage = e => handle(JSON.parse(e.data));
   ws.onclose = () => setTimeout(connect, 1000);
 }
@@ -116,6 +143,7 @@ function handle(m) {
   switch (m.type) {
     case "state": {
       const was = !!S.state.recording;
+      if (S.state.models !== "ready" && m.state.models === "ready") loadVoiceprints(true).catch(() => {});
       S.state = m.state;
       const scrCard = $('[data-new="screen"]'); if (scrCard) scrCard.hidden = m.state.platform === "darwin";   // macOS 版暂不支持录屏
       const r = m.state.recording;
@@ -124,6 +152,7 @@ function handle(m) {
                   marks: r.marks || [], paused: r.paused};
         r.finals.forEach(f => { if (!S.live.order.includes(f.speaker)) S.live.order.push(f.speaker); });
         buildLanes(); renderFeed(); renderShares();
+        window.Briefing?.reset();
       }
       if (r) { S.live.paused = r.paused; renderLiveHead(); $("#liveSub").textContent = r.screen ? "正在录屏和录音。停止后整理成文字稿，画面和文字一一对应" : "实时字幕，停止后自动整理成文字稿"; }
       if (was !== !!r && S.page === "rec") go("rec");
@@ -153,6 +182,7 @@ function handle(m) {
       S.live.partial = null;
       orderOf(m.final.speaker);
       S.live.finals.push(m.final);
+      window.Briefing?.live();
       appendFinal(m.final); renderPartial(); renderShares(); renderLiveHead(); syncLanes();
       break;
     case "merge":     // 实时发现两个“说话人”其实是同一个人：把以前的字幕也改过来
@@ -203,7 +233,12 @@ function handle(m) {
       if (S.page === "notes") loadNotes();
       break;
     case "minutes":
-      if (m.status === "running" && S.detail?.id === m.id) { S.detail.ai = {status: "running", stage: m.stage}; renderDetail(); break; }
+      if (m.status === "done" && m.revised) minutesFeedback.delete(m.id);
+      if (m.status === "running" && S.detail?.id === m.id) {
+        S.detail.ai = m;
+        if (S.tab === "minutes" || (S.tab === "read" && !document.activeElement?.closest(".nrow"))) renderDetail();
+        break;
+      }
       if (m.status === "done") toast(`「${m.title}」${m.note || "AI 处理完了"}`);
       if (m.status === "error") toast(m.error, true);
       if (S.selected === m.id) loadDetail(m.id, true);
@@ -280,8 +315,9 @@ async function renderUpNext() {
   const now = new Date(), end = new Date(now); end.setHours(23, 59, 59);
   const evs = (await api(`/api/calendar?start=${isoLocal(new Date(now - 30 * 60000))}&end=${isoLocal(end)}`).catch(() => []))
     .filter(e => !(e.recorded || []).length).slice(0, 3);
-  box.innerHTML = evs.length ? `<div class="h4">今天的日程</div>` + evs.map(e => `<button class="up-row" data-ev="${e.id}">
-      <span class="mono">${e.start.slice(11, 16)}</span><span class="t">${esc(e.title)}</span><span class="hint">${MODE_NAME[e.mode]}${e.num_speakers ? ` · ${e.num_speakers} 人` : ""}</span><span class="go">开始 →</span></button>`).join("") : "";
+  box.innerHTML = evs.length ? `<div class="h4">今天的日程</div>` + evs.map(e => `<div class="prep-row"><button class="up-row" data-ev="${e.id}">
+      <span class="mono">${e.start.slice(11, 16)}</span><span class="t">${esc(e.title)}</span><span class="go">开始 →</span></button><button class="btn sec sm" data-prep="${e.id}">会前简报</button></div>`).join("") : "";
+  $$("[data-prep]",box).forEach(b=>b.onclick=()=>Briefing.show(evs.find(e=>e.id===b.dataset.prep)));
   $$("#upNext [data-ev]").forEach(b => b.onclick = () => startFromEvent(evs.find(e => e.id === b.dataset.ev)));
 }
 function startFromEvent(e) {
@@ -510,12 +546,31 @@ setInterval(() => { if (S.page === "rec" && S.state.recording && !document.hidde
 
 /* ---------------- 会议列表 ---------------- */
 S.lib = "meeting";
+let meetingRequest = 0;
 async function loadMeetings() {
-  S.meetings = await api(`/api/meetings?kind=${S.lib}&q=${encodeURIComponent($("#search").value)}`);
+  const request = ++meetingRequest;
+  const inMeetingLibrary = S.page === "meet";
+  $("#setTools").hidden = !inMeetingLibrary;
+  const [rows, collections] = await Promise.all([
+    api(`/api/meetings?kind=${S.lib}&q=${encodeURIComponent($("#search").value)}`),
+    inMeetingLibrary ? api("/api/meeting-sets") : Promise.resolve([])
+  ]);
+  if (request !== meetingRequest) return;
+  S.meetings = inMeetingLibrary ? filterMeetingSets(rows, collections) : rows;
+  if (inMeetingLibrary && $("#setFilter").value && !S.meetings.some(m => m.id === S.selected)) {
+    S.selected = null; S.detail = null;
+  }
   renderMeetings();
-  const needs = S.meetings.reduce((a, m) => a + (m.needs || 0), 0);
+  const needs = S.meetings.reduce((a, m) => a + (m.archived ? 0 : m.needs || 0), 0);
   const inLib = S.page === "meet" || S.page === "video";
-  if (inLib && !S.selected && S.meetings.length) loadDetail(S.meetings[0].id);
+  if (inLib && !S.selected && S.meetings.length) {
+    const first = S.meetings.find(m => !m.archived) || ($("#search").value && S.meetings[0]);
+    if (first) loadDetail(first.id);
+    else {
+      renderDetail();
+      if (!S.detail) $("#detail .empty-detail").textContent = "会议已全部归档";
+    }
+  }
   if (inLib && !S.meetings.length) renderDetail();
   if (S.lib === "meeting") { const b = $("#navBadge"); b.hidden = !needs; b.textContent = needs; }
 }
@@ -541,8 +596,10 @@ function renderMeetings() {
       : `<div class="list-empty">还没有会议。<br>点右上角「开始录音」，或把 iPhone 里的录音拖进窗口。</div>`;
     return;
   }
-  const need = S.meetings.filter(m => m.status === "done" && m.needs);
-  const rest = S.meetings.filter(m => !(m.status === "done" && m.needs));
+  const archived = S.meetings.filter(m => m.archived);
+  const active = S.meetings.filter(m => !m.archived);
+  const need = active.filter(m => m.status === "done" && m.needs);
+  const rest = active.filter(m => !(m.status === "done" && m.needs));
   const row = m => `<button class="mrow ${m.status === "done" && !m.needs ? "quiet" : ""}" data-id="${esc(m.id)}" ${m.id === S.selected ? 'aria-current="true"' : ""}>
       <span class="pd ${rowDot(m)}"></span>
       <span style="min-width:0"><span class="t">${m.favorite ? `<i class="ico-fav" title="已收藏">★</i>` : ""}${m.screen ? `<i class="ico-scr" title="录了屏幕"></i>` : ""}${esc(m.title)}</span><span class="s">${hm(m.created)} · ${m.status === "recording" ? "录音中" : durText(m.duration)}${m.category ? ` · ${esc(m.category)}` : ""}${m.site ? ` · ${SITE_NAME[m.site] || "视频"}` : ""}</span>${
@@ -551,23 +608,58 @@ function renderMeetings() {
   if (need.length) html += `<div class="grp">等你起名字</div>` + need.map(row).join("") + `<div class="mdiv"></div>`;
   let last = "";
   rest.forEach(m => { const g = dayLabel(m.created); if (g !== last) { html += `<div class="grp">${g}</div>`; last = g; } html += row(m); });
+  if (archived.length) {
+    const open = $("#search").value || $(".archive-list", box)?.open;
+    html += `<details class="archive-list" ${open ? "open" : ""}><summary>已归档 · ${archived.length}</summary>${archived.map(row).join("")}</details>`;
+  }
   box.innerHTML = html;
 }
 $("#mscroll").addEventListener("click", e => { const b = e.target.closest(".mrow"); if (b) loadDetail(b.dataset.id); });
 
 /* ---------------- 会议详情 ---------------- */
 async function loadDetail(id, quiet = false) {
+  if (S.selected !== id) sourceLookup?.abort();
   if (S.selected !== id) { stopPlay(); S.tab = "read"; }
   S.selected = id;
-  $$(".mrow").forEach(r => r.toggleAttribute("aria-current", r.dataset.id === id));
+  $$(".mrow").forEach(r => r.setAttribute("aria-current", String(r.dataset.id === id)));
   const fresh = S.detail?.id !== id;
-  try { S.detail = await api(`/api/meetings/${encodeURIComponent(id)}`); }
-  catch { if (!quiet) S.detail = null; else return; }
+  if (fresh && !quiet) {
+    S.detail = null;
+    Reader.prepare(null);
+    $("#detail").innerHTML = '<div class="empty-detail" role="status">正在打开…</div>';
+  }
+  try {
+    const detail = await api(`/api/meetings/${encodeURIComponent(id)}`);
+    if (S.selected !== id) return;
+    S.detail = detail;
+  } catch {
+    if (quiet || S.selected !== id) return;
+    S.detail = null;
+  }
   if (fresh && S.detail?.minutes) S.tab = "minutes";
   renderDetail();
 }
+function timelineParts(d, duration) {
+  const chapters = (d.chapters || []).filter(c => c.label && Number.isFinite(c.start) && c.start >= 0 && c.start < duration)
+    .sort((a, b) => a.start - b.start);
+  if (chapters.length) {
+    const parts = [];
+    for (const c of chapters) {
+      const last = parts.at(-1);
+      if (last?.start === c.start) { last.label += " · " + c.label; continue; }
+      if (last) last.end = c.start;
+      parts.push({start: c.start, end: duration, label: c.label});
+    }
+    return parts;
+  }
+  return d.paragraphs.filter(p => p.start < duration && p.end > p.start).map((p, i) => ({
+    start: Math.max(0, p.start), end: Math.min(duration, p.end),
+    label: p.text?.trim().slice(0, 48) || `第 ${i + 1} 段`
+  }));
+}
 function renderDetail() {
   const d = S.detail, box = $("#detail");
+  Reader.prepare(d);
   if (!d) {
     box.innerHTML = `<div class="empty-detail">${S.lib === "video" ? (S.meetings.length ? "选一个视频" : "转好的视频会出现在这里") : S.meetings.length ? "选一场会议看文字稿" : "录完的会议会出现在这里"}</div>`;
     syncVideo();
@@ -582,8 +674,9 @@ function renderDetail() {
       <button class="tag add" id="addTag">＋ 标签</button>${d.title_before ? `<span class="ai-name">名字是 AI 按内容起的<button id="titleBack" title="${esc(d.title_before)}">改回原名</button></span>` : ""}</div>` : "";
   let html = `<div class="dhead"><div class="ttl"><h1 id="dTitle" title="点击改名">${esc(d.title)}</h1><div class="meta">${meta}</div></div>
     ${done ? `<button class="btn ${d.favorite ? "sec fav-on" : "gh"}" id="favBtn" title="${d.favorite ? "已收藏：单独存放，清理旧录音时不会动" : "收藏：单独存放，清理旧录音时不会动"}">${d.favorite ? "★ 已收藏" : "☆ 收藏"}</button>` : ""}${S.listHide ? `<button class="btn gh" id="listShow" title="显示列表">☰ 列表</button>` : ""}${d.video && S.vhide ? `<button class="btn sec" id="vshow">显示视频</button>` : ""}${done && d.minutes ? `<button class="btn sec" id="exportBtn">导出${d.kind === "video" ? "笔记" : "纪要"} ▾</button>` : ""}${d.video_url ? `<button class="btn gh" id="openSrc">原视频</button>` : ""}
-    ${done ? `<button class="btn sec" data-open="md">打开 Markdown</button><button class="btn sec" data-open="docx">打开 Word</button><button class="btn gh" id="copyAll">复制全文</button>` : ""}
-    <button class="btn gh" data-open="folder">文件夹</button>${busy ? "" : `<button class="btn gh" id="delMeeting">删除</button>`}</div>${info}`;
+    ${done ? Reader.more() + `<button class="btn sec" data-open="md">打开 Markdown</button><button class="btn sec" data-open="docx">打开 Word</button><button class="btn gh" id="copyAll">复制全文</button>` : ""}
+    ${done && d.kind !== "video" ? `<button class="btn sec" data-brain-meeting="${esc(d.id)}">在新脑暴中引用</button>` : ""}
+    <button class="btn gh" data-open="folder">文件夹</button>${busy ? "" : `<button class="btn gh" id="delMeeting">删除</button>`}${done ? "</div></details>" : ""}</div>${info}${d.kind === "video" ? "" : meetingMemberships(d.id)}`;
 
   if (d.status === "recording") {
     html += `<div class="dbody"><div class="card state-card"><h3><span class="pd rec"></span>这场会还在录</h3><p>实时字幕在录音页，停止后会自动整理。</p><div class="acts"><button class="btn pri" id="goLive">看实时字幕</button></div></div></div>`;
@@ -594,7 +687,7 @@ function renderDetail() {
       ${d.live ? `<div class="h4" style="margin-bottom:8px">录音时的实时字幕</div><div class="live-log">${esc(d.live)}</div>` : ""}</div>`;
   } else if (!done) {
     html += d.video_url && !d.video
-      ? `<div class="dbody"><div class="card state-card"><h3><span class="pd bad"></span>视频没有下载下来</h3><p>${esc(d.error || "下载中途停止了")}</p><div class="acts"><button class="btn pri" id="reprocess">重新下载</button><button class="btn gh" data-go-settings>视频网站账号</button></div></div>`
+      ? `<div class="dbody"><div class="card state-card"><h3><span class="pd bad"></span>视频没有下载下来</h3><p>${esc(d.error || "下载中途停止了")}</p><div class="acts"><button class="btn pri" id="reprocess">重新下载</button><button class="btn gh" data-go-settings="accounts">视频网站账号</button></div></div>`
       : `<div class="dbody"><div class="card state-card"><h3><span class="pd bad"></span>文字稿没有整理完</h3><p>${esc(d.error || "可能是程序中途被关闭，录音文件还在。")}</p><div class="acts"><button class="btn pri" id="reprocess">重新整理</button></div></div>`;
     html += `
       ${d.live ? `<div class="h4" style="margin-bottom:8px">录音时的实时字幕</div><div class="live-log">${esc(d.live)}</div>` : ""}</div>`;
@@ -604,64 +697,82 @@ function renderDetail() {
     const pending = d.people.filter(p => p.pending).length;
     const marks = d.marks || [];
     const ch = d.chapters || [];
-    const chapRail = ch.length ? `<div class="chap-rail">${ch.map((c, i) => {
-      const end = i + 1 < ch.length ? ch[i + 1].start : D;
-      return `<button class="chap" data-ch="${i}" style="left:${c.start / D * 100}%;width:${Math.max(end - c.start, 0) / D * 100}%" title="${clock(c.start)} ${esc(c.label)}"><span>${esc(c.label)}</span></button>`;
-    }).join("")}</div>` : "";
+    const parts = timelineParts(d, D);
+    const chapRail = ch.length ? `<div class="chap-rail" aria-label="章节">${ch.map((c, i) =>
+      `<button class="chap" data-ch="${i}"><time>${clock(c.start)}</time>${esc(c.label)}</button>`
+    ).join("")}</div>` : "";
     html += `<div class="timeline">${chapRail}<div class="marks-rail">${marks.map(m =>
       `<button class="mk ${m.status === "on" ? "" : "sug"}" data-mk="${m.id}" style="left:${m.start / D * 100}%" title="${clock(m.start)} ${esc(m.text.slice(0, 40))}"></button>`).join("")}</div>
-    <div class="strip" id="strip" title="点一下从这里开始播放">${
+    <div class="seek-wrap"><div class="strip ${parts.length ? "segmented" : ""}" id="strip" role="slider" tabindex="0" aria-label="播放位置" aria-valuemin="0" aria-valuemax="${D}" aria-valuenow="0">${
       d.segments.map(([p, s, e]) => `<span style="left:${s / D * 100}%;width:${(e - s) / D * 100}%;background:var(--g${p % 6}a)"></span>`).join("")
-    }<div class="now" id="playhead" hidden></div></div><div class="axis">${ticks}</div>
-    <div class="legend">${d.people.map((p, i) => `<span>${avatar(p.label, i, "s")}${esc(p.label)}<em>${Math.round(p.share * 100)}%</em></span>`).join("")}</div></div>
+    }${parts.map(p => `<i class="seek-part" aria-hidden="true" style="left:${p.start / D * 100}%;width:${(p.end - p.start) / D * 100}%"><b>${esc(p.label)}</b></i>`).join("")}
+    <div class="now" id="playhead" hidden></div><i class="seek-cursor" hidden></i></div>
+    <output class="seek-preview" hidden></output></div><div class="axis">${ticks}</div>
+    <div class="legend">${d.people.map((p, i) => `<span style="--speaker-color:var(--g${i % 6}a)">${avatar(p.label, i, "s")}${esc(p.label)}<em>${Math.round(p.share * 100)}%</em></span>`).join("")}</div></div>
     <div class="dtabs"><div class="tabs" role="tablist">
       <button role="tab" data-tab="minutes" aria-selected="${S.tab === "minutes"}">${d.kind === "video" ? "笔记" : "纪要"}${d.ai?.status === "running" ? ` <span class="pd run"></span>` : ""}</button>
       <button role="tab" data-tab="chat" aria-selected="${S.tab === "chat"}">问答${d.chat?.length ? ` <span class="mono" style="color:var(--fg3)">${d.chat.length}</span>` : ""}</button>
       <button role="tab" data-tab="read" aria-selected="${S.tab === "read"}">文字稿</button>
       <button role="tab" data-tab="marks" aria-selected="${S.tab === "marks"}">重点${marks.length ? ` <span class="mono" style="color:var(--fg3)">${marks.length}</span>` : ""}</button>
+      ${Reader.taskTab(d)}
       <button role="tab" data-tab="raw" aria-selected="${S.tab === "raw"}">Markdown</button>
       ${d.kind === "video" ? "" : `<button role="tab" data-tab="people" aria-selected="${S.tab === "people"}">发言人${pending ? `<span class="cap">${pending}</span>` : ""}</button>`}
-    </div></div>
+    </div><button class="btn sec sm" id="mediaToggle">播放</button></div>
     <div class="dbody" id="dbody">${tabBody(d)}</div>`;
   }
   const draft = $("#chatInp")?.value, focused = document.activeElement?.id === "chatInp";
   const keep = box.dataset.view === `${d.id}|${S.tab}` ? box.scrollTop : null;
   box.dataset.view = `${d.id}|${S.tab}`;
   box.innerHTML = html;
+  if (done) Reader.mount(d);
   box.scrollTop = keep != null ? keep : Math.min(box.scrollTop, $(".dtabs") ? $(".dtabs").offsetTop : 0);
   syncVideo();
   if (draft && $("#chatInp")) { $("#chatInp").value = draft; if (focused) $("#chatInp").focus(); }
   bindDetail();
+  syncPlaybackControl();
 }
 function markOf(d, p) {
-  return (d.marks || []).find(m => m.start < p.end - 0.05 && m.end > p.start + 0.05 && m.status === "on") ||
-         (d.marks || []).find(m => m.start < p.end - 0.05 && m.end > p.start + 0.05);
+  const covers = m => m.source === "ai" ? m.start >= Math.floor(p.start) && m.start < p.end &&
+    d.paragraphs.find(candidate => m.start < candidate.end) === p : m.start < p.end - 0.05 && m.end > p.start + 0.05;
+  return (d.marks || []).find(m => m.status === "on" && covers(m)) || (d.marks || []).find(covers);
 }
 S.hi = localStorage.getItem("hi") !== "0";
 S.follow = localStorage.getItem("follow") !== "0";
 S.hotwords = [];
-const KW_WORDS = "决定|确定|定了|定下来|结论|截止|之前完成|负责|必须|一定要|务必|重点|关键|风险|问题是|下一步|待办|跟进|预算|报价|合同|上线|交付|延期|目标|deadline|KPI";
+const KW_WORDS = "最终决定|一致同意|我们决定|会议决定|结论是|主要风险是|目前卡在|负责.{1,12}?(?:提交|完成|交付)|截止(?:日期|时间)|延期至|必须在|务必在";
 const KW_TIME = "下{0,2}(?:周|星期|礼拜)[一二三四五六日天]|(?:这|本|下|上)(?:周|个月|月|季度)|月底|月初|年底|季度末|明天|后天|今天|今晚|[一二三四五六七八九十\\d]{1,3}月(?:[一二三四五六七八九十\\d]{1,3}[号日])?|\\d{1,2}[:：]\\d{2}";
 const KW_NUM = "\\d+(?:[.,]\\d+)?\\s*(?:%|％|万|亿|千|百|元|块|美元|美金|个|人|天|周|月|年|号|点|小时|分钟|倍|台|套|家|次|w|k|K|M)?";
 let kwRe = null;
 function buildKw() {
   const hot = S.hotwords.filter(w => w.length >= 2).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  kwRe = new RegExp(`(${[KW_TIME, KW_WORDS, ...hot, KW_NUM].join("|")})`, "g");
+  hot.sort((a, b) => b.length - a.length);
+  kwRe = new RegExp(`(${[...hot, KW_WORDS, KW_TIME, KW_NUM].join("|")})`, "gi");
 }
 api("/api/hotwords").then(h => { S.hotwords = h.words || []; buildKw(); }).catch(buildKw);
 buildKw();
-function hiKey(text) {           // 数字、时间、人名术语（热词）、“决定 / 截止 / 负责”这类词加亮
-  if (!S.hi || !text) return esc(text);
+function hiKey(text, important) {
+  if (!S.hi || !text || !important) return esc(text);
+  const hits = [];
+  for (const found of text.matchAll(kwRe)) {
+    const m = found[0], i = found.index ?? 0;
+    if (!m.trim() || /^\d$/.test(m)) continue;
+    hits.push({text: m, start: i, end: i + m.length});
+  }
+  hits.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const chosen = [];
+  for (const hit of hits) {
+    if (!chosen.some(x => hit.start < x.end && hit.end > x.start)) chosen.push(hit);
+  }
   let out = "", last = 0;
-  text.replace(kwRe, (m, _g, i) => {
-    if (!m.trim() || /^\d$/.test(m)) return m;          // 单个数字不算
-    out += esc(text.slice(last, i)) + `<b class="kw">${esc(m)}</b>`; last = i + m.length; return m;
-  });
+  for (const hit of chosen) {
+    out += esc(text.slice(last, hit.start)) + `<b class="kw">${esc(hit.text)}</b>`;
+    last = hit.end;
+  }
   return out + esc(text.slice(last));
 }
-function hl(text) {
+function hl(text, important) {
   const q = $("#search").value.trim();
-  if (!q) return hiKey(text);
+  if (!q) return hiKey(text, important);
   return esc(text).split(esc(q)).join(`<mark>${esc(q)}</mark>`);
 }
 function fmtTok(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : n.toLocaleString(); }
@@ -673,12 +784,19 @@ function usageLine(u, cost, cur) {
   return `输入 ${fmtTok(total)}${read ? `（缓存命中 ${Math.round(read / total * 100)}%）` : ""} / 输出 ${fmtTok(u.output_tokens)}${cost != null ? ` · 约 ${money(cost, cur)}` : ""}`;
 }
 const MODEL_NAME = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-haiku-5-5": "Claude Haiku 5.5"};
+const minutesFeedback = new Map();
+function proofreadStatus(ai) {
+  const failed = ai.status === "error";
+  return `<span class="pd ${failed ? "bad" : "run"}"></span><span>${esc(failed ? ai.error : ai.stage)}</span><span class="grow"></span><button class="btn sec sm" data-proof-retry="${esc(ai.run_id)}">${failed ? "重试校对" : "重新启动校对"}</button>`;
+}
 function minutesBody(d) {
-  const ai = d.ai || {status: "none"};
+  const proof = d.ai?.task === "proofread" && ["running", "error"].includes(d.ai.status);
+  const ai = proof ? {status:"none"} : d.ai || {status:"none"};
+  if (proof && d.ai.status === "running") return `<div class="pr-bar">${proofreadStatus(d.ai)}</div>`;
   if (ai.status === "running")
     return `<div class="card state-card"><h3><span class="pd run"></span>${esc(ai.stage || "AI 处理中")}</h3><p>一小时的会议大约要一两分钟。</p></div>`;
   const hasKey = hasAI();
-  let html = "";
+  let html = proof ? `<div class="pr-bar">${proofreadStatus(d.ai)}</div>` : "";
   if (ai.status === "error")
     html += `<div class="card state-card"><h3><span class="pd bad"></span>纪要没生成出来</h3><p>${esc(ai.error)}</p>
       <div class="acts"><button class="btn pri" data-gen>重试</button><button class="btn gh" data-go-settings>去设置</button></div></div>`;
@@ -689,18 +807,35 @@ function minutesBody(d) {
           <div class="acts"><button class="btn pri" data-gen>${isV ? "生成笔记" : "生成纪要"}</button></div></div>`
       : `<div class="card state-card"><h3>还没有纪要</h3><p>在设置里添加一个 AI 模型（Claude、DeepSeek、通义千问、Kimi…或第三方中转），就能生成摘要、决定、待办和问题。</p>
           <div class="acts"><button class="btn pri" data-go-settings>去设置</button></div></div>`;
-    return html;
+    return html+(d.paragraphs.length?'<div class="mins">'+meetingMapHtml(d)+'</div>':"");
   }
   if (S.minEdit?.id === d.id) return html + minutesEditor(d);
-  const x = m.data, t = s => `<span class="mono" data-t="${s}" title="播放">${clock(s)}</span>`;
+  const x = m.data, t = Reader.cite;
   const sorted = items => [...items].sort((a, b) => (b.important ? 1 : 0) - (a.important ? 1 : 0));
   const sec = (title, items, row) => items.length ? `<div class="sec"><h3>${title}<em>${items.length}</em></h3>${sorted(items).map(i => row(i).replace('<div class="mi">', `<div class="mi${i.important ? " imp" : ""}">`)).join("")}</div>` : "";
-  html += `<div class="mins">${x.headline ? `<div class="headline">${esc(x.headline)}</div>` : ""}<div class="sum">${boldMd(x.summary)}</div>` +
-    (x.diagram ? `<div class="sec"><h3>结构图<em>${x.diagram.branches.some(b => b.kind === "chain") ? "并列的分支是导图，箭头是逻辑链路" : "导图"}</em></h3>${diagramHtml(x.diagram)}</div>` : "") +
+  html += '<div class="mins"><div class="revision-bar"><button class="btn sec sm" id="revisionHistory">版本历史</button>' +
+    (d.minutes_stale ? '<span>文字稿已变更，当前纪要基于旧稿</span>' + (hasKey ? '<button class="btn sec sm" data-gen>按最新稿生成</button>' : '') : '') + '</div>';
+  if (hasKey) {
+    const draft = minutesFeedback.get(d.id) || "";
+    html += `<details class="min-feedback" ${draft ? "open" : ""}><summary>指出问题，重新生成</summary>
+      <label for="minFeedback">希望修正什么？</label>
+      <textarea class="inp" id="minFeedback" rows="3" placeholder="例如：预算只讨论过，请从决定移到待解决的问题。">${esc(draft)}</textarea>
+      <button class="btn pri sm" id="minRevise" ${draft.trim() ? "" : "disabled"}>按反馈重新生成</button></details>`;
+  }
+  const summary = document.createElement("div");
+  summary.innerHTML = d.summary_html ?? esc(x.summary);
+  const firstTitle = summary.querySelector(":scope > h3:first-child");
+  const heading = firstTitle || document.createElement("h3");
+  if (!firstTitle) heading.textContent = isV ? "内容摘要" : "会议结论";
+  heading.className = "summary-title";
+  const title = summary.textContent.trim() || x.headline ? heading.outerHTML : "";
+  firstTitle?.remove();
+  html += title + `${x.headline ? `<div class="headline">${esc(x.headline)}</div>` : ""}<div class="sum">${summary.innerHTML}</div>` +
+    (isV ? "" : Insights.findings(d)) +
+    sec("决定", x.decisions || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) + Reader.todos(d) +
+    meetingMapHtml(d) +
     sec("要点", x.key_points || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("金句", x.quotes || [], i => `<div class="mi">${t(i.start_sec)}<p class="quote">“${esc(i.text)}”</p></div>`) +
-    sec("待办", x.todos || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.task)}${i.owner ? `<span class="st mine who">${esc(i.owner)}</span>` : ""}${i.due ? `<span class="st need who">${esc(i.due)}</span>` : ""}</p></div>`) +
-    sec("决定", x.decisions || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("待解决的问题", x.issues || [], i => `<div class="mi">${t(i.start_sec)}<p>${esc(i.text)}</p></div>`) +
     sec("议题", x.topics || [], i => `<div class="mi">${t(i.start_sec)}<p><b>${esc(i.title)}</b>　${esc(i.summary)}</p></div>`) +
     `<div class="mins-foot"><button class="btn sec sm" id="exportBtn2">导出纪要 ▾</button><button class="btn gh sm" id="minEdit">编辑</button><span class="src-note">由 ${esc(m.provider ? m.provider + " · " : "")}${esc(MODEL_NAME[m.model] || m.model)} 生成 · ${usageLine(m.usage, m.cost ?? m.cost_usd, m.currency || "$")} · ${esc(m.created.replace("T", " ").slice(0, 16))}${
@@ -743,11 +878,28 @@ async function sendChat(id, q) {
     if (S.detail?.id === id && S.tab === "chat") { renderDetail(); $("#detail").scrollTop = $("#detail").scrollHeight; $("#chatInp")?.focus(); }
   }
 }
-function boldMd(t) { return esc(t || "").replace(/\*\*(.+?)\*\*/g, "<mark>$1</mark>"); }
-function diagramHtml(dg) {
-  return `<div class="dg"><div class="root">${esc(dg.root)}</div><div class="brs">${dg.branches.map(b => `<div class="br ${b.kind}"><div class="bl">${esc(b.label)}</div>${
-    b.kind === "chain" ? `<div class="chain">${b.items.map(i => `<span>${esc(i)}</span>`).join("<i>→</i>")}</div>`
-      : `<div class="leaves">${b.items.map(i => `<span>${esc(i)}</span>`).join("")}</div>`}</div>`).join("")}</div></div>`;
+let sourceLookup = null;
+const sourceCache = new WeakMap();
+function diagramHtml(dg, paragraphs) {
+  const clean = text => String(text || "").replace(/\s+/g, "").toLowerCase();
+  const sources = paragraphs.map(p => [p.text, p.zh].map(clean));
+  function node(label, evidence, style, path) {
+    const quote = clean(evidence?.quote);
+    const matches = [];
+    if (quote.length >= 2) sources.forEach((texts, i) => {
+      if (texts.some(text => text.includes(quote))) matches.push(i);
+    });
+    const timed = matches.filter(i => Math.floor(paragraphs[i].start) === evidence?.start_sec);
+    const k = timed.length === 1 ? timed[0] : matches.length === 1 ? matches[0] : -1;
+    if (k < 0) return `<button class="${style}" data-source-path="${JSON.stringify(path)}" title="用当前 AI 模型定位原话">${esc(label)}</button>`;
+    return `<button class="${style}" data-paragraph="${k}" title="查看 ${clock(paragraphs[k].start)} 的原话">${esc(label)}</button>`;
+  }
+  const rows = dg.branches.map((b, j) => {
+    const chain = b.kind === "chain";
+    const items = b.items.map((s, i) => node(s, b.item_evidence?.[i], "map-point", [j, i]));
+    return `<div class="map-route"><div class="map-topic">${node(b.label, b.evidence, "map-branch", [j])}<small>${chain ? "递进" : "并列"} · ${items.length}</small></div><div class="map-points ${chain ? "sequential" : ""}">${items.join("")}</div></div>`;
+  });
+  return `<div class="dg map-flow">${node(dg.root, dg.evidence, "map-subject", [])}${rows.join("")}</div><div class="source-status" role="status"></div>`;
 }
 const MIN_SECS = [["decisions", "决定", "text"], ["todos", "待办", "task"], ["issues", "待解决的问题", "text"], ["key_points", "要点", "text"], ["quotes", "金句", "text"]];
 function minutesEditor(d) {
@@ -755,7 +907,7 @@ function minutesEditor(d) {
   const secs = MIN_SECS.filter(([k]) => isV ? ["key_points", "quotes"].includes(k) : !["key_points", "quotes"].includes(k));
   return `<div class="mins med">
     <label class="field"><span>一句话结论</span><input class="inp" data-f="headline" value="${esc(x.headline || "")}"></label>
-    <label class="field"><span>摘要（用 **两个星号** 包住的词会加亮）</span><textarea class="inp" rows="6" data-f="summary">${esc(x.summary || "")}</textarea></label>
+    <label class="field"><span>摘要（支持 ### 小标题、空行分段、Markdown 表格和 **重点**）</span><textarea class="inp" rows="8" data-f="summary">${esc(x.summary || "")}</textarea></label>
     ${secs.map(([k, name, f]) => `<div class="sec"><h3>${name}</h3>${(x[k] || []).map((it, i) => `<div class="med-row" data-k="${k}" data-i="${i}">
         <button class="imp-t ${it.important ? "on" : ""}" data-imp title="标为最关键">★</button>
         <textarea class="inp" rows="1" data-v="${f}">${esc(it[f] || "")}</textarea>
@@ -784,13 +936,21 @@ function bindMinutesEditor(d) {
   $("#medCancel").onclick = () => { S.minEdit = null; renderDetail(); };
   $("#medSave").onclick = async () => {
     MIN_SECS.forEach(([k, , f]) => { if (x[k]) x[k] = x[k].filter(it => (it[f] || "").trim()); });
-    S.detail = await api(`/api/meetings/${encodeURIComponent(d.id)}/minutes`, {method: "PUT", body: {data: x}});
+    const updated = await api(`/api/meetings/${encodeURIComponent(d.id)}/minutes`, {method: "PUT", body: {data: x, revision:S.minEdit.revision}});
+    if (S.selected !== d.id || S.minEdit?.data !== x) return;
+    S.detail = updated;
     S.minEdit = null; renderDetail(); toast("纪要已保存");
   };
 }
+function voiceprintChoices() {
+  return `<option value="">${S.vp.length ? "选择已有声纹" : "暂无已存声纹"}</option>` + S.vp.map(v => `<option value="${esc(v.name)}">${esc([v.name,v.organization,...(v.groups||[])].filter(Boolean).join(" · "))}</option>`).join("");
+}
 function tabBody(d) {
-  if (S.tab === "minutes") return minutesBody(d);
-  if (S.tab === "chat") return chatBody(d);
+  if (S.tab === "tasks") return '<div class="mins">'+(Reader.todos(d)||"暂无待办")+'</div>';
+  if (S.tab === "minutes") {
+    return Reader.archiveBody(d) || '<skill-picker purpose="纪要"></skill-picker>' + minutesBody(d);
+  }
+  if (S.tab === "chat") return '<skill-picker purpose="问答"></skill-picker>' + chatBody(d);
   if (S.tab === "marks") {
     const ms = d.marks || [];
     const add = `<div class="flash-add"><input class="inp" id="flashAdd" placeholder="补一条闪念：想到的问题、要补充的…（记在${playing != null || !vplayer.paused ? "现在播放的位置" : "会议结尾"}）"><button class="btn sec sm" id="flashAddGo">记下</button></div>`;
@@ -806,51 +966,65 @@ function tabBody(d) {
   if (S.tab === "raw") return `<div class="md-bar"><div class="seg" id="mdMode">
       <button data-md="view" aria-pressed="${!S.mdSource}">排版</button><button data-md="src" aria-pressed="${!!S.mdSource}">源码</button></div></div>` +
     (S.mdSource ? `<pre class="md">${mdHighlight(d.markdown)}</pre>` : `<div class="mdv">${renderMd(d.markdown)}</div>`);
-  if (S.tab === "people") return d.people.map((p, i) => `<div class="prow">${avatar(p.label, i)}
+  if (S.tab === "people") return Insights.header(d) + d.people.map((p, i) => `<div class="prow">${avatar(p.label, i)}
       <div><span class="nm">${esc(p.label)}</span> ${p.known ? `<span class="st ok">已存声纹</span>` : p.pending ? `<span class="st need">待命名</span>` : ""}</div>
       <span class="mono">${p.minutes} 分钟 · ${Math.round(p.share * 100)}%</span>
-      <input class="inp" list="vpNames" placeholder="改成…" data-person="${i}">
-      <button class="btn sec sm" data-rename="${i}">改名</button></div>`).join("") +
+      <div class="vp-name"><select class="inp vp-choice" aria-label="选择已有声纹">${voiceprintChoices()}</select><input class="inp" placeholder="也可输入新名字" data-person="${i}"></div>
+      <button class="btn sec sm" data-rename="${i}">改名</button></div>` + Insights.speaker(d,p,i)).join("") +
     `<div class="hint" style="margin-top:12px">改成同一个名字，会把两个人合并成一个。改名后会存进声纹库。</div>`;
   let html = "";
   if (d.naming.length) {
     html += `<div class="card needcard" id="needCard"><h3>有 ${d.naming.length} 个人我还不认识</h3>
-      <div class="one">听一下，填上名字。以后的会议我会自动认出来</div>
+      <div class="one">试听后选择已有声纹，或输入新名字并保存。</div>
       ${d.naming.map(n => `<div class="nrow" data-spk="${esc(n.spk)}">${avatar(n.label, n.p)}
         <span class="who">${esc(n.label)}<span class="mono">${n.minutes} 分钟</span></span>
         <span class="q" title="${esc(n.sample_text)}">“${esc(n.sample_text)}”</span>
-        <input class="inp" list="vpNames" placeholder="填名字">
+        <div class="vp-name"><select class="inp vp-choice" aria-label="选择已有声纹">${voiceprintChoices()}</select><input class="inp" placeholder="也可输入新名字"></div>
         <span class="acts"><button class="btn sec sm" data-act="listen">试听</button><button class="btn pri sm" data-act="save">保存</button><button class="btn gh sm" data-act="skip">跳过</button></span></div>`).join("")}
     </div>`;
   }
+  html += d.foreign ? '<skill-picker purpose="翻译"></skill-picker>' : '<skill-picker purpose="校对"></skill-picker>';
   const hasZh = d.paragraphs.some(p => p.zh);
   if (hasZh || (d.foreign && hasAI())) html += `<div class="pr-bar">${hasZh ? `<span>${d.translated?.missing ? `还有 ${d.translated.missing} 句没翻译` : d.ai?.status === "running" ? esc(d.ai.stage || "翻译中") + "…" : "已翻译成中文"}</span><span class="grow"></span>
       <div class="seg" id="trSeg"><button data-tr="both" aria-pressed="${S.trView === "both"}">双语</button><button data-tr="src" aria-pressed="${S.trView === "src"}">原文</button><button data-tr="zh" aria-pressed="${S.trView === "zh"}">中文</button></div>` :
       `<span>这是${LANG_NAME[d.language] || "外语"}内容</span><span class="grow"></span>${d.ai?.status === "running" ? `<span class="pd run"></span><span>${esc(d.ai.stage || "")}</span>` : `<button class="btn sec sm" data-translate>翻译成中文</button>`}`}
       ${hasZh && d.translated?.missing && d.ai?.status !== "running" ? `<button class="btn gh sm" data-translate>补全翻译</button>` : ""}</div>`;
   const pr = d.foreign ? null : d.proofread;
-  if (pr) html += `<div class="pr-bar"><span>AI 校对改了 ${pr.changed} 处${pr.model ? `（${esc(pr.model)}）` : ""}</span><span class="grow"></span>
-      <div class="seg" id="origSeg"><button data-o="0" aria-pressed="${!S.showOrig}">校对后</button><button data-o="1" aria-pressed="${!!S.showOrig}">识别原文</button></div>
-      <button class="btn gh sm" id="prRevert">撤销校对</button>${hasAI() ? `<button class="btn gh sm" data-proof>重新校对</button>` : ""}</div>`;
-  else if (d.foreign) { /* 外语：上面是翻译栏 */ }
+  const hasEdits = d.paragraphs.some(p => p.edited);
+  const original = (pr || hasEdits) && S.showOrig;
+  const proofJob = d.ai?.task === "proofread" && ["running", "error"].includes(d.ai.status);
+  if (proofJob) html += `<div class="pr-bar">${proofreadStatus(d.ai)}</div>`;
+  if (pr || hasEdits) html += `<div class="pr-bar"><span>${pr ? `最近一次校对改了 ${pr.changed} 句` : "已保存人工修改"}</span><span class="grow"></span>
+      <div class="seg" id="origSeg"><button data-o="0" aria-pressed="${!S.showOrig}">校对后</button><button data-o="1" aria-pressed="${!!S.showOrig}">识别原文</button><button data-reconstruct>重构</button></div>
+      ${pr ? '<button class="btn gh sm" id="prRevert">撤销 AI 校对</button>' : ""}
+      ${hasAI() && d.ai?.status !== "running" ? `<button class="btn gh sm" data-proof>全文校对</button>${d.correction_examples ? '<button class="btn sec sm" data-proof="similar" title="参考本场人工修改，仅检查其他句子中的相关用词">按我的修改校对同类词</button>' : ""}` : ""}</div>`;
+  else if (d.foreign || proofJob) { /* 上面已显示任务栏 */ }
   else if (hasAI() && d.ai?.status !== "running") html += `<div class="pr-bar"><span>识别有错字？让 AI 结合上下文改一遍，原文会保留</span><span class="grow"></span><button class="btn sec sm" data-proof>AI 校对</button></div>`;
-  else if (d.ai?.status === "running") html += `<div class="pr-bar"><span class="pd run"></span><span>${esc(d.ai.stage || "AI 处理中")}…</span></div>`;
+  else if (d.ai?.status === "running") html += `<div class="pr-bar"><span class="pd run"></span><span>${esc(d.ai.stage || "AI 处理中")}…</span><span class="grow"></span></div>`;
   const chs = d.chapters || [];
   let ci = 0;
-  html += `<div class="rd-bar"><button class="tgl" id="followBtn" aria-pressed="${S.follow}" title="播放时标出正在讲的那句，并自动滚动">跟读</button>
-    <button class="tgl" id="hiBtn" aria-pressed="${S.hi}" title="加亮数字、时间、人名术语和“决定、截止、负责”这类词">重点词</button>
+  html += `<div class="rd-bar">${pr || hasEdits ? "" : '<button class="btn sec sm" data-reconstruct>重构</button>'}<button class="tgl" id="followBtn" aria-pressed="${S.follow}" title="播放时标出正在讲的那句，并自动滚动">跟读</button>
+    <button class="tgl" id="hiBtn" aria-pressed="${S.hi}" title="在重点段落内标出时间、数字、术语和决定">重点词</button>
     <span class="hint">${d.video ? "点任意一段，视频跳过去" : "点任意一段播放"}${S.follow ? "；正在讲的那句会标出来" : ""}</span></div>`;
   const subsOf = p => (d.subs || []).map((x, i) => [i, x]).filter(([, x]) => x[0] >= p.start - 0.01 && x[1] <= p.end + 0.01);
   const spans = (list, f) => list.map(([i, x]) => `<span class="s" data-si="${i}">${f(x)}</span>`).join("");
   html += `<div class="read">${d.paragraphs.map((p, k) => {
     let head = "";
-    while (ci < chs.length && chs[ci].start <= p.start + 1) { head += `<div class="chap-head" data-t="${chs[ci].start}"><span class="mono">${clock(chs[ci].start)}</span>${esc(chs[ci].label)}</div>`; ci++; }
+    while (ci < chs.length && chs[ci].start <= p.start + 1) {
+      const chapter = chs[ci++];
+      head += `<button class="chap-head" data-t="${chapter.start}"><span>${esc(chapter.label)}</span><span class="mono">${clock(chapter.start)}</span></button>`;
+    }
     const person = d.people[p.p], mk = markOf(d, p), on = mk && mk.status === "on";
-    const shown = S.showOrig ? p.orig : p.text;
-    const ss = S.follow && !S.showOrig ? subsOf(p) : [];
-    const zh = hasZh && S.trView !== "src" && p.zh ? `<p class="zh">${ss.length ? spans(ss, x => hl(x[3] || "")) : hl(p.zh)}</p>` : "";
+    const highlight = text => hl(text, !!mk);
+    const shown = original ? p.orig : p.text;
+    const ss = S.follow && !original ? subsOf(p) : [];
+    const zh = hasZh && S.trView !== "src" && p.zh ? `<p class="zh">${ss.length ? spans(ss, x => highlight(x[3] || "")) : highlight(p.zh)}</p>` : "";
     const src = hasZh && S.trView === "zh" && p.zh ? "" : null;
-    return head + `<div class="trow ${on ? "keyp" : mk ? "sugp" : ""} ${p.fixed && !S.showOrig ? "fixed" : ""}" tabindex="0" data-k="${k}">${avatar(person.label, p.p)}<div><div class="hd"><span class="nm">${esc(person.label)}</span><span class="tm">${clock(p.start)}</span></div>${src === "" ? "" : `<p title="${p.fixed ? `识别原文：${esc(p.orig)}` : "双击修改文字"}">${ss.length ? spans(ss, x => hl(x[2]) + (/[a-z0-9.,?!]$/i.test(x[2]) ? " " : "")) : hl(shown)}</p>`}${zh}</div>
+    return head + `<div class="trow ${on ? "keyp" : mk ? "sugp" : ""}" tabindex="0" data-k="${k}">
+      <span class="tm">${clock(p.start)}</span>
+      <div><div class="hd">${avatar(person.label, p.p, "s")}<span class="nm">${esc(person.label)}</span>${!original && (p.edited || p.fixed) ? `<span class="proof-label">${p.edited ? "人工修改" : "已校对"}</span>` : ""}
+        ${!original ? `<button class="btn gh sm" data-edit-transcript="${k}">编辑文字</button>` : ""}</div>
+        ${src === "" ? "" : `<p title="${p.fixed ? `识别原文：${esc(p.orig)}` : "双击修改文字"}">${ss.length ? spans(ss, x => highlight(x[2]) + (/[a-z0-9.,?!]$/i.test(x[2]) ? " " : "")) : highlight(shown)}</p>`}${zh}</div>
       <button class="star ${on ? "on" : ""}" data-star="${k}" title="${on ? "取消重点" : "标为重点"}">${on ? "★" : "☆"}</button></div>`;
   }).join("")}</div>`;
   return html;
@@ -867,16 +1041,17 @@ function mdHighlight(md) {
 }
 function bindDetail() {
   const d = S.detail, id = d.id;
+  Insights.bind(d);
   $$("[data-open]").forEach(b => b.onclick = () => api(`/api/meetings/${encodeURIComponent(id)}/open`, {method: "POST", body: {what: b.dataset.open}}));
   $("#copyAll") && ($("#copyAll").onclick = () => copyText(d.plain).then(() => toast("已复制全文")));
   $("#delMeeting") && ($("#delMeeting").onclick = async () => {
-    if (!await ask(`删除「${d.title}」？`, "录音和文字稿都会删掉，不能恢复。")) return;
+    if (!await ask(`删除「${d.title}」？`, "将永久删除录音、文字稿、纪要和本场问答，以及所有包含这场会议的跨会议问答记录。", "永久删除")) return;
     await api(`/api/meetings/${encodeURIComponent(id)}`, {method: "DELETE"});
     toast(`已删除「${d.title}」`); S.selected = null; S.detail = null; renderDetail(); loadMeetings();
   });
   $("#goLive") && ($("#goLive").onclick = () => go("rec"));
   $("#reprocess") && ($("#reprocess").onclick = async () => { await api(`/api/meetings/${encodeURIComponent(id)}/process`, {method: "POST"}); toast(d.video_url && !d.video ? "重新开始下载" : "已重新加入整理队列"); });
-  $$("[data-go-settings]").forEach(b => b.onclick = () => go("settings"));
+  $$("[data-go-settings]").forEach(b => b.onclick = () => { go("settings"); selectSettingsPanel(b.dataset.goSettings || "providers"); });
   $("#exportBtn") && ($("#exportBtn").onclick = e => openExport(e.currentTarget, id));
   $("#openSrc") && ($("#openSrc").onclick = () => window.open(d.video_url, "_blank"));
   $("#listShow") && ($("#listShow").onclick = () => setListHide(false));
@@ -936,18 +1111,15 @@ function bindDetail() {
     await api(`/api/meetings/${encodeURIComponent(id)}/chat`, {method: "DELETE"}); S.detail.chat = []; renderDetail();
   });
   $$("[data-tab]").forEach(b => b.onclick = () => {
+    sourceLookup?.abort();
     S.tab = b.dataset.tab; renderDetail();
     const box = $("#detail"), top = $(".dtabs")?.offsetTop || 0;
     if (S.tab === "chat") { box.scrollTop = box.scrollHeight; $("#chatInp")?.focus(); }
     else if (box.scrollTop > top) box.scrollTop = top;
   });
   $$("#mdMode [data-md]").forEach(b => b.onclick = () => { S.mdSource = b.dataset.md === "src"; renderDetail(); });
-  $("#strip").onclick = e => {
-    const r = e.currentTarget.getBoundingClientRect(), D = d.duration || 1;
-    const at = (e.clientX - r.left) / r.width * D;
-    const k = d.paragraphs.findIndex(p => at < p.end);
-    play(at, at + 60, k);
-  };
+  bindMeetingSeek(d);
+  $("#mediaToggle").onclick = toggleMeetingPlayback;
   const markAct = async body => {
     S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/marks`, {method: "POST", body});
     renderDetail();
@@ -960,25 +1132,93 @@ function bindDetail() {
     S.detail.ai = {status: "running", stage: "翻译成中文"}; renderDetail();
   });
   $$("#origSeg [data-o]").forEach(b => b.onclick = () => { S.showOrig = b.dataset.o === "1"; renderDetail(); });
+  const rebuild = $("[data-reconstruct]");
+  if (rebuild) rebuild.onclick = () => openReconstruction(d);
   $("#prRevert") && ($("#prRevert").onclick = async () => {
-    if (!await ask("撤销 AI 校对？", "文字稿会恢复成语音识别的原文。纪要不会自动重新生成。", "撤销")) return;
-    S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/proofread/revert`, {method: "POST"}); renderDetail(); toast("已恢复识别原文");
+    if (!await ask("撤销 AI 校对？", "AI 修改的句子将恢复为识别原文，人工修改过的句子会保留。", "撤销")) return;
+    const detail = await api(`/api/meetings/${encodeURIComponent(id)}/proofread/revert`, {method: "POST"});
+    if (S.selected === id) { S.detail = detail; renderDetail(); }
+    toast("已撤销 AI 校对");
   });
   $$("[data-proof]").forEach(b => b.onclick = async () => {
-    await api(`/api/meetings/${encodeURIComponent(id)}/proofread`, {method: "POST"});
-    S.detail.ai = {status: "running", stage: "AI 校对文字稿"}; renderDetail();
+    b.disabled = true;
+    try {
+      const query = b.dataset.proof === "similar" ? "?similar_words=true" : "";
+      await api(`/api/meetings/${encodeURIComponent(id)}/proofread${query}`, {method: "POST"});
+      if (S.selected === id) await loadDetail(id, true);
+    } finally { b.disabled = false; }
   });
-  $$("[data-gen]").forEach(b => b.onclick = async () => {
-    await api(`/api/meetings/${encodeURIComponent(id)}/minutes`, {method: "POST"});
-    S.detail.ai = {status: "running", error: ""}; renderDetail();
+  $$("[data-proof-retry]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await api(`/api/meetings/${encodeURIComponent(id)}/proofread?retry_run=${encodeURIComponent(b.dataset.proofRetry)}`, {method: "POST"}); if (S.selected === id) await loadDetail(id, true); }
+    finally { b.disabled = false; }
   });
-  $$("[data-go-settings]").forEach(b => b.onclick = () => go("settings"));
+  const generateMinutes = async (button, feedback = "") => {
+    button.disabled = true;
+    try {
+      await api(`/api/meetings/${encodeURIComponent(id)}/minutes`, {method: "POST", body: {feedback}});
+      if (S.selected === id) await loadDetail(id, true);
+    } finally { button.disabled = false; }
+  };
+  $$("[data-gen]").forEach(b => b.onclick = () => generateMinutes(b));
+  const feedbackInput = $("#minFeedback"), revise = $("#minRevise");
+  if (feedbackInput && revise) {
+    feedbackInput.oninput = () => {
+      minutesFeedback.set(id, feedbackInput.value);
+      revise.disabled = !feedbackInput.value.trim();
+    };
+    revise.onclick = () => generateMinutes(revise, feedbackInput.value.trim());
+  }
+  $$("[data-go-settings]").forEach(b => b.onclick = () => { go("settings"); selectSettingsPanel(b.dataset.goSettings || "providers"); });
   $("#exportBtn2") && ($("#exportBtn2").onclick = e => openExport(e.currentTarget, id));
-  $("#minEdit") && ($("#minEdit").onclick = () => { S.minEdit = {id, data: JSON.parse(JSON.stringify(d.minutes.data))}; renderDetail(); });
+  $("#minEdit") && ($("#minEdit").onclick = () => { S.minEdit = {id, revision:d.minutes_revision, data: JSON.parse(JSON.stringify(d.minutes.data))}; renderDetail(); });
   if ($(".med")) bindMinutesEditor(d);
+  $("#revisionHistory")?.addEventListener("click", () => openRevisionHistory(d));
+  function focusParagraph(k) {
+    const row = $(`.read .trow[data-k="${k}"]`);
+    if (row) {
+      $(".read .evidence-row")?.classList.remove("evidence-row");
+      row.classList.add("evidence-row");
+      row.focus({preventScroll: true});
+      row.scrollIntoView({block: "center", behavior: reduce ? "instant" : "smooth"});
+    }
+  }
+  $$(".dg button").forEach(button => button.onclick = async () => {
+    sourceLookup?.abort();
+    let k = button.dataset.paragraph;
+    if (k == null) {
+      const controller = new AbortController();
+      sourceLookup = controller;
+      const status = $(".source-status"), path = button.dataset.sourcePath;
+      const cached = sourceCache.get(d) || new Map();
+      sourceCache.set(d, cached);
+      try {
+        if (!cached.has(path)) {
+          status.innerHTML = `正在按「${esc(button.textContent)}」的含义定位原话… <button class="btn gh sm">取消</button>`;
+          status.querySelector("button").onclick = () => { controller.abort(); status.textContent = ""; };
+          const hit = await api(`/api/meetings/${encodeURIComponent(id)}/diagram-source`, {
+            method: "POST", signal: controller.signal, body: {path: JSON.parse(path), label: button.textContent}
+          });
+          if (controller.signal.aborted || !button.isConnected) return;
+          if (!hit) { status.textContent = "文字稿中未找到支持这个节点的原话。"; return; }
+          const p = d.paragraphs[hit.paragraph];
+          if (!hit.quote || ![p?.text, p?.zh].some(v => v?.includes(hit.quote))) {
+            status.textContent = "当前文字稿和定位结果不一致，请刷新后重试。"; return;
+          }
+          cached.set(path, hit.paragraph);
+        }
+        k = cached.get(path);
+      } catch (err) {
+        if (!controller.signal.aborted) status.textContent = err.message || "语义定位失败，点击节点重试。";
+        return;
+      } finally { if (sourceLookup === controller) sourceLookup = null; }
+    }
+    Reader.remember();
+    S.tab = "read"; renderDetail();
+    focusParagraph(k);
+  });
   $$(".mins [data-t]").forEach(b => b.onclick = () => {
-    const at = +b.dataset.t, k = d.paragraphs.findIndex(p => at < p.end);
-    play(at, at + 30, k);
+    Reader.evidence(+b.dataset.t);
   });
   $$("[data-mk]").forEach(b => b.onclick = () => {
     const m = d.marks.find(x => x.id === +b.dataset.mk); if (!m) return;
@@ -1007,23 +1247,15 @@ function bindDetail() {
     else if (mk) markAct({action: "accept", id: mk.id});
     else markAct({action: "add", start: p.start, end: p.end, text: p.text.slice(0, 120)}).then(() => toast("已标为重点"));
   });
-  $$(".read .trow p").forEach(el => el.ondblclick = e => {
-    e.stopPropagation();
-    const k = +el.closest(".trow").dataset.k, p = d.paragraphs[k];
-    stopPlay(); el.textContent = p.text; el.contentEditable = "true"; el.focus();
-    getSelection().selectAllChildren(el); getSelection().collapseToEnd();
-    const finish = async save => {
-      el.contentEditable = "false"; el.onblur = el.onkeydown = null;
-      const text = el.textContent.trim();
-      if (save && text !== p.text) {
-        S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/edit`, {method: "POST", body: {start: p.start, end: p.end, text}});
-        toast(text ? "已修改" : "已删除这段");
-      }
-      renderDetail();
+  $$("[data-edit-transcript]").forEach(button => {
+    const edit = e => {
+      e.stopPropagation();
+      stopPlay();
+      editTranscript(id, d, d.paragraphs[+button.dataset.editTranscript]);
     };
-    el.onkeydown = ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); finish(true); } if (ev.key === "Escape") finish(false); };
-    el.onblur = () => finish(true);
-    el.onclick = ev => ev.stopPropagation();
+    button.onclick = edit;
+    const paragraph = button.closest(".trow").querySelector("p:not(.zh)");
+    if (paragraph) paragraph.ondblclick = edit;
   });
   $$(".read .trow").forEach(row => {
     const k = +row.dataset.k, p = d.paragraphs[k];
@@ -1031,22 +1263,29 @@ function bindDetail() {
     const nm = row.querySelector(".nm");
     nm.title = "点一下改成别人说的";
     nm.onclick = e => { e.stopPropagation(); openSpeakerMenu(e.currentTarget, p); };
-    row.onclick = fn; row.onkeydown = e => { if (e.key === "Enter") fn(); };
+    row.onclick = () => { if(getSelection().isCollapsed)fn(); }; row.onkeydown = e => { if (e.key === "Enter" && e.target===row) fn(); };
   });
   // 起名字
   $$(".nrow").forEach(row => {
     const spk = row.dataset.spk, n = d.naming.find(x => x.spk === spk), inp = row.querySelector("input");
+    row.querySelector(".vp-choice")?.addEventListener("change", e => { if (e.target.value) inp.value = e.target.value; });
     const save = async skip => {
       const name = inp.value.trim();
       if (!skip && !name) { inp.focus(); return; }
+      row.querySelectorAll("button,input").forEach(el => { el.disabled = true; });
       row.classList.add("gone");
       const body = skip ? {skip: [spk]} : {names: {[spk]: name}};
       const merged = !skip && d.people.some(p => p.label === name);
-      S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/speakers`, {method: "POST", body});
-      if (!skip) toast(merged ? `已和「${name}」合并，并记住了声音` : `已记住 ${name}，以后会自动认出`);
-      setTimeout(() => { renderDetail(); $(".nrow input")?.focus(); loadVoiceprints(true); loadMeetings(); }, 300);
+      try {
+        S.detail = await api(`/api/meetings/${encodeURIComponent(id)}/speakers`, {method: "POST", body});
+        if (!skip) toast(merged ? `已和「${name}」合并，并记住了声音` : `已记住 ${name}，以后会自动认出`);
+        setTimeout(() => { renderDetail(); $(".nrow input")?.focus(); loadVoiceprints(true); loadMeetings(); }, 300);
+      } catch {
+        row.classList.remove("gone");
+        row.querySelectorAll("button,input").forEach(el => { el.disabled = false; });
+      }
     };
-    row.querySelector('[data-act="listen"]').onclick = () => n.sample && play(n.sample[0] / 1000, Math.min(n.sample[1] / 1000, n.sample[0] / 1000 + 15), -1);
+    row.querySelector('[data-act="listen"]').onclick = () => n.sample && play(n.sample[0] / 1000, Math.min(n.sample[1] / 1000, n.sample[0] / 1000 + 15), -1, {sample: true});
     row.querySelector('[data-act="save"]').onclick = () => save(false);
     row.querySelector('[data-act="skip"]').onclick = () => save(true);
     inp.onkeydown = e => { if (e.key === "Enter") save(false); };
@@ -1054,6 +1293,7 @@ function bindDetail() {
   // 发言人页签：改名
   $$("[data-rename]").forEach(b => {
     const i = +b.dataset.rename, inp = $(`input[data-person="${i}"]`);
+    inp.closest(".prow")?.querySelector(".vp-choice")?.addEventListener("change", e => { if (e.target.value) inp.value = e.target.value; });
     const go2 = async () => {
       const name = inp.value.trim(); if (!name) { inp.focus(); return; }
       const names = Object.fromEntries(d.people[i].spks.map(s => [s, name]));
@@ -1074,18 +1314,84 @@ function openMenu(anchor, html, bind) {
   setTimeout(() => window.addEventListener("mousedown", outside, true));
 }
 function openExport(anchor, id) {
-  openMenu(anchor, `<div class="mt">导出纪要</div>
-    <button data-x="copy_image">复制成图片<span class="mhint">直接粘贴到微信、飞书</span></button>
-    <button data-x="image">保存长图（PNG）</button>
-    <button data-x="md">保存 Markdown 文件</button>
-    <button data-x="md_text">复制 Markdown 文本</button>`, menu => menu.querySelectorAll("[data-x]").forEach(b => b.onclick = async () => {
-      const kind = b.dataset.x; closeMenu();
-      if (kind.includes("image")) toast("正在生成图片…");
-      const r = await api(`/api/meetings/${encodeURIComponent(id)}/export`, {method: "POST", body: {kind}});
+  const d = S.detail;
+  if (d?.id !== id || !d.minutes) return;
+  const selected = $$("#dbody [data-keep]:checked").map(el => el.dataset.keep);
+  const excerpts = d.archive_choices?.filter(x => selected.includes(x.key)) || [];
+  const labels = {headline:"会议结论",summary:"摘要",findings:"有价值的发现",decisions:"决定",todos:"待办",issues:"待解决的问题",key_points:"要点",
+    topics:"议题",quotes:"金句",diagram:"结构图",chapters:"分段",terms:"词频清单"};
+  const options = {title:"标题",info:"日期、时长、标签和来源",people:"发言人和负责人",times:"时间戳",credit:"生成模型与署名"};
+  const dlg = document.createElement("dialog");
+  dlg.className = "idea-dialog export-scope";
+  dlg.setAttribute("aria-label","导出范围");
+  dlg.innerHTML = `<h2>导出范围</h2>
+    <div class="seg" id="exportSource"></div>
+    <div class="scope-head"><b>正文</b><button class="btn gh sm" id="scopeAll">全选</button></div>
+    <div class="scope-grid" id="scopeContent"></div>
+    <b>附加信息</b><div class="scope-grid" id="scopeOptions"></div>
+    <label>导出方式<select class="inp" id="exportKind">
+      <option value="md">保存 Markdown 文件</option><option value="md_text">复制 Markdown 文本</option>
+      <option value="image">保存长图（PNG）</option><option value="copy_image">复制成图片</option>
+    </select></label>
+    <p role="alert" hidden></p><footer><button class="btn gh" id="scopeClose">取消</button><button class="btn pri" id="scopeSave">导出</button></footer>`;
+  document.body.append(dlg);
+  const save = $("#scopeSave",dlg), all = $("#scopeAll",dlg), content = $("#scopeContent",dlg), error = $("p",dlg);
+  const choice = (key, label, checked) => `<label><input type="checkbox" value="${key}" ${checked ? "checked" : ""}>${label}</label>`;
+  const names = {minutes:"当前纪要"};
+  if (d.archive?.selected.length) names.archive = "已归档标注";
+  if (excerpts.length) names.selection = "当前勾选";
+  let source = excerpts.length ? "selection" : d.archive ? "archive" : "minutes";
+  const buttons = $("#exportSource",dlg);
+  buttons.hidden = Object.keys(names).length < 2;
+  buttons.innerHTML = Object.entries(names).map(([key,name])=>`<button data-src="${key}">${name}</button>`).join("");
+  function update() {
+    const count = $$("input:checked",content).length;
+    all.textContent = count === $$("input",content).length ? "清空" : "全选";
+    save.disabled = !count;
+  }
+  function draw() {
+    $$("button",buttons).forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.src === source)));
+    const picked = source === "archive" ? d.archive.selected : excerpts;
+    content.innerHTML = Object.entries(labels).map(([key,label])=>{
+      const value = source === "minutes" ? d.minutes.data[key] : picked.filter(x=>x.kind === key);
+      if (key === "terms" && source === "minutes" && d.paragraphs?.length) return choice(key,label,false);
+      if (!value || Array.isArray(value) && !value.length) return "";
+      const count = Array.isArray(value) ? " · "+value.length : "";
+      return choice(key,label+count,source!=="minutes" || ["headline","summary","decisions","todos"].includes(key));
+    }).join("");
+    $("#scopeOptions",dlg).innerHTML = Object.entries(options).map(([key,label])=>choice(key,label,key==="title")).join("");
+    if (!$("input:checked",content) && $("input",content)) $("input",content).checked=true;
+    update();
+  }
+  buttons.onclick = e=>{ if(e.target.dataset.src) {source=e.target.dataset.src; draw()} };
+  content.onchange = update;
+  all.onclick = () => {
+    const checked = all.textContent === "全选";
+    $$("input",content).forEach(el=>el.checked=checked);update();
+  };
+  $("#scopeClose",dlg).onclick = ()=>dlg.close();
+  dlg.onclose = ()=>{dlg.remove();anchor.focus()};
+  save.onclick = async () => {
+    const kind = $("#exportKind",dlg).value;
+    const sections = $$("input:checked",dlg).map(el=>el.value);
+    const scope = {source,sections,revision:d.minutes_revision,archived_at:d.archive?.archived_at,selected};
+    error.hidden = true;
+    $$("input,select,button",dlg).forEach(el=>el.disabled=true);
+    save.textContent="导出中…";
+    dlg.oncancel=e=>e.preventDefault();
+    try {
+      const r = await api(`/api/meetings/${encodeURIComponent(id)}/export`, {method:"POST",body:{kind,scope}});
+      dlg.close();
       if (kind === "md_text") { await copyText(r.text); toast("已复制 Markdown"); }
       else if (kind === "copy_image") toast("图片已复制，可以直接粘贴");
       else toast(`已保存：${r.path.split(/[\\/]/).pop()}`);
-    }));
+    } catch(err) {
+      error.textContent=err.message; error.hidden=false;
+      dlg.oncancel=null; save.textContent="导出";
+      $$("input,select,button",dlg).forEach(el=>el.disabled=false);
+    }
+  };
+  draw(); dlg.showModal();
 }
 async function copyText(text) {
   try { await navigator.clipboard.writeText(text); }
@@ -1122,14 +1428,19 @@ function openSpeakerMenu(anchor, para) {
   menu.hidden = false;
   menu.style.left = Math.min(r.left, innerWidth - menu.offsetWidth - 12) + "px";
   menu.style.top = Math.min(r.bottom + 6, innerHeight - menu.offsetHeight - 12) + "px";
+  let picked = false;
   const pick = async label => {
     closeMenu();
-    if (!label || label === cur) return;
+    if (picked || !label || label === cur) return;
+    picked = true;
     S.detail = await api(`/api/meetings/${encodeURIComponent(d.id)}/reassign`, {method: "POST", body: {start: para.start, end: para.end, label}});
     toast(`已改成 ${label} 说的`); renderDetail(); loadMeetings();
   };
   menu.querySelectorAll("button").forEach(b => b.onclick = () => pick(b.dataset.label));
   const inp = menu.querySelector("input");
+  // 选择 datalist 中已有声纹时浏览器只触发 change，不会触发 Enter。
+  // 两条路径都提交同一份 reassign 请求，避免看起来选中了名字但实际没有保存。
+  inp.onchange = () => pick(inp.value.trim());
   inp.onkeydown = e => { if (e.key === "Enter") pick(inp.value.trim()); if (e.key === "Escape") closeMenu(); };
   setTimeout(() => window.addEventListener("mousedown", outside, true));
 }
@@ -1138,7 +1449,93 @@ function closeMenu() { $("#spkMenu").hidden = true; window.removeEventListener("
 
 /* 播放 */
 const player = $("#player");
-let playing = null, playFrom = 0;
+let playing = null, playFrom = 0, sampleEnd = null;
+function bindMeetingSeek(d) {
+  const strip = $("#strip"), preview = $(".seek-preview"), cursor = $(".seek-cursor");
+  const duration = +strip.getAttribute("aria-valuemax");
+  const parts = timelineParts(d, duration);
+  const clamp = t => Math.max(0, Math.min(duration, t));
+  const timeAt = e => {
+    const box = strip.getBoundingClientRect();
+    return clamp((e.clientX - box.left) / box.width * duration);
+  };
+  function previewAt(t) {
+    const part = parts.find(p => p.start <= t && t < p.end);
+    preview.textContent = [clock(t), part?.label].filter(Boolean).join(" · ");
+    preview.hidden = cursor.hidden = false;
+    const width = strip.clientWidth, hint = preview.offsetWidth;
+    preview.style.left = Math.max(0, Math.min(width - hint, width * t / duration - hint / 2)) + "px";
+    cursor.style.left = t / duration * 100 + "%";
+  }
+  function hide() { preview.hidden = cursor.hidden = true; }
+  function seek(t) {
+    const at = Math.min(clamp(t), Math.max(0, duration - 0.05));
+    play(at, at + 60, d.paragraphs.findIndex(p => at < p.end));
+  }
+  strip.onpointerdown = e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    strip.setPointerCapture(e.pointerId);
+    previewAt(timeAt(e));
+  };
+  strip.onpointermove = e => { if (e.isPrimary) previewAt(timeAt(e)); };
+  strip.onpointerleave = e => { if (!strip.hasPointerCapture(e.pointerId)) hide(); };
+  strip.onpointerup = e => {
+    if (!strip.hasPointerCapture(e.pointerId)) return;
+    strip.releasePointerCapture(e.pointerId);
+    hide();
+    seek(timeAt(e));
+  };
+  strip.onpointercancel = hide;
+  strip.onkeydown = e => {
+    const now = Number(strip.getAttribute("aria-valuenow"));
+    const at = {ArrowLeft: now - 5, ArrowRight: now + 5, Home: 0, End: duration}[e.key];
+    if (at === undefined) return;
+    e.preventDefault();
+    seek(at);
+  };
+}
+
+function positionPlayhead(t) {
+  const strip = $("#strip");
+  if (!strip) return;
+  const D = +strip.getAttribute("aria-valuemax");
+  const at = Math.max(0, Math.min(t, D));
+  strip.setAttribute("aria-valuenow", at.toFixed(2));
+  strip.setAttribute("aria-valuetext", clock(at));
+  Reader.position(at);
+  $("#playhead").style.left = Math.min(100, at / D * 100) + "%";
+}
+function meetingMedia() {
+  if (!S.detail || S.detail.id !== S.selected) return null;
+  const media = S.detail.video ? vplayer : player;
+  return media.dataset.mid === S.selected ? media : null;
+}
+function syncPlaybackControl() {
+  const button = $("#mediaToggle");
+  if (!button) return;
+  const media = meetingMedia();
+  const active = media && !media.ended && !media.error;
+  const t = active ? (media === vplayer ? v2a(media.currentTime) : playFrom + media.currentTime) : 0;
+  Reader.playButton(button,active && !media.paused);
+  const head = $("#playhead");
+  if (head) {
+    head.hidden = !(active && (t > 0 || !media.paused));
+    positionPlayhead(t);
+  }
+}
+function playbackError(error) {
+  if (error.name !== "AbortError") toast("播放失败", true);
+}
+function toggleMeetingPlayback() {
+  const media = meetingMedia();
+  if (media && !media.paused) media.pause();
+  else if (media && !media.ended && !media.error && !(media === vplayer && S.vhide)) {
+    media.play().catch(playbackError);
+  } else {
+    const t = media === vplayer && !media.ended ? v2a(media.currentTime) : 0;
+    play(t, t + 120, S.detail.paragraphs.findIndex(p => p.end > t));
+  }
+}
 function a2v(t) {        // 文字的时间 → 视频的时间（录屏暂停过时按锚点换算）
   const m = S.detail?.vmap || []; if (!m.length) return t;
   let [a, v] = m[0]; for (const x of m) if (x[0] <= t) [a, v] = x; return v + (t - a);
@@ -1147,9 +1544,10 @@ function v2a(t) {
   const m = S.detail?.vmap || []; if (!m.length) return t;
   let [a, v] = m[0]; for (const x of m) if (x[1] <= t) [a, v] = x; return a + (t - v);
 }
-function play(start, end, k) {
+function play(start, end, k, options = {}) {
   lastFollow = -1;
-  if (S.follow && !(S.detail?.video)) end = Math.max(end, start + 120);
+  sampleEnd = options.sample ? end : null;
+  if (!options.sample && !S.detail?.video) end = start + 120;
   if (S.detail?.video && S.detail.id === S.selected) {
     playing = k; playFrom = 0;
     player.pause();
@@ -1158,25 +1556,32 @@ function play(start, end, k) {
     return;
   }
   playing = k; playFrom = start;
+  notePlaying = null;
+  player.dataset.mid = S.selected;
   player.src = `/api/meetings/${encodeURIComponent(S.selected)}/clip?start=${start.toFixed(2)}&end=${end.toFixed(2)}`;
-  player.play().catch(() => toast("播放失败", true));
+  player.play().catch(playbackError);
   $$(".read .trow").forEach(r => r.classList.toggle("playing", +r.dataset.k === k));
   const ph = $("#playhead"); if (ph) ph.hidden = false;
 }
 function stopPlay() {
+  sampleEnd = null;
   player.pause(); playing = null;
+  delete player.dataset.mid;
   if (!vplayer.paused) vplayer.pause();
   $$(".read .trow").forEach(r => r.classList.remove("playing"));
   const ph = $("#playhead"); if (ph) ph.hidden = true;
 }
 player.ontimeupdate = () => {
-  const ph = $("#playhead"), D = S.detail?.duration, t = playFrom + player.currentTime;
-  if (ph && D) ph.style.left = t / D * 100 + "%";
+  if (meetingMedia() !== player) return;
+  const t = playFrom + player.currentTime;
+  positionPlayhead(t);
   followAt(t, !player.paused);
 };
-player.onended = () => {           // 跟读时一段接一段播下去
+player.onended = () => {           // 接续音频分片，独立于文字跟读开关
+  if (meetingMedia() !== player) return;
+  if (sampleEnd !== null) { stopPlay(); return; }
   const d = S.detail, next = playFrom + (player.duration || 0);
-  if (S.follow && d && next < (d.duration || 0) - 0.5) play(next, next + 120, -1);
+  if (player.duration > 0 && d && next < (d.duration || 0) - 0.5) play(next, next + 120, -1);
   else stopPlay();
 };
 let lastFollow = -1, followScroll = 0;
@@ -1190,7 +1595,7 @@ function followAt(t, playing) {
   const els = $$(`.read .s[data-si="${i}"]`);
   els.forEach(x => x.classList.add("now"));
   const box = $("#detail"), el = els[0];
-  if (playing && el && Date.now() - followScroll > 800) {
+  if (playing && el && sampleEnd === null && Date.now() - followScroll > 800) {
     const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
     if (r.top < b.top + 90 || r.bottom > b.bottom - 60) { followScroll = Date.now(); el.scrollIntoView({block: "center", behavior: "smooth"}); }
   }
@@ -1200,12 +1605,19 @@ function followAt(t, playing) {
 const MODE_NAME = {offline: "线下会议", online: "线上会议", screen: "录屏会议"};
 const isoLocal = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const HOUR_H = 48;
-let calWeek = null, calSel = null;
+let calWeek = null, calSel = null, calRequest = 0;
 function weekStart(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() - (x.getDay() + 6) % 7); return x; }
 async function loadCal() {
+  const request = ++calRequest;
   if (!calWeek) calWeek = weekStart(new Date());
   const end = new Date(calWeek); end.setDate(end.getDate() + 7);
-  S.cal = await api(`/api/calendar?start=${isoLocal(calWeek)}&end=${isoLocal(end)}`);
+  const [events, tasks] = await Promise.all([
+    api(`/api/calendar?start=${isoLocal(calWeek)}&end=${isoLocal(end)}`),
+    api("/api/reader/tasks")
+  ]);
+  if (request !== calRequest || S.page !== "cal") return;
+  S.cal = events;
+  CalendarTasks.load(tasks);
   renderCal();
 }
 function renderCal() {
@@ -1213,41 +1625,44 @@ function renderCal() {
   const today = new Date().toDateString();
   $("#calTitle").textContent = `${days[0].getMonth() + 1} 月 ${days[0].getDate()} 日 – ${days[6].getMonth() + 1} 月 ${days[6].getDate()} 日`;
   $("#calDays").innerHTML = `<span></span>` + days.map(d => `<div class="${d.toDateString() === today ? "today" : ""}">周${WEEK[d.getDay()]}<b>${d.getDate()}</b></div>`).join("");
-  let html = `<div class="cal-hours">${[...Array(24)].map((_, h) => `<div style="top:${h * HOUR_H}px">${pad(h)}:00</div>`).join("")}</div>`;
+  const hours = CalendarTasks.hours(days, S.cal);
+  let html = `<div class="cal-hours">${hours.map((h,i) => `<div style="top:${i * HOUR_H}px">${pad(h)}:00</div>`).join("")}</div>`;
   days.forEach((d, i) => {
     const key = isoLocal(d).slice(0, 10);
-    const evs = S.cal.filter(e => e.start.slice(0, 10) === key);
+    const evs = CalendarTasks.layout(S.cal, key);
     html += `<div class="cal-col ${d.toDateString() === today ? "today" : ""}" data-day="${key}">` + evs.map(e => {
-      const s = new Date(e.start), en = new Date(e.end);
-      const top = (s.getHours() + s.getMinutes() / 60) * HOUR_H, hgt = Math.max(22, (en - s) / 3600000 * HOUR_H - 2);
+      const {top, hgt, lane, width} = e;
       const done = (e.recorded || []).length;
-      return `<button class="cal-ev ${e.mode} ${done ? "done" : ""} ${calSel === e.id ? "sel" : ""}" data-eid="${e.id}" style="top:${top}px;height:${hgt}px">
+      return `<button class="cal-ev ${e.mode} ${done ? "done" : ""} ${calSel === e.id ? "sel" : ""}" data-eid="${esc(e.id)}" title="${esc(e.title)} · ${e.start.slice(11,16)}–${e.end.slice(11,16)}" style="top:${top}px;height:${hgt}px;left:calc(${lane*width}% + 2px);width:calc(${width}% - 4px)">
         <b>${esc(e.title)}</b><span>${e.start.slice(11, 16)}–${e.end.slice(11, 16)}${done ? " · 已录" : ""}</span></button>`;
     }).join("") + `</div>`;
   });
   const now = new Date();
-  if (days.some(d => d.toDateString() === now.toDateString())) {
+  if (hours.includes(now.getHours()) && days.some(d => d.toDateString() === now.toDateString())) {
     const i = days.findIndex(d => d.toDateString() === now.toDateString());
-    html += `<div class="cal-now" style="top:${(now.getHours() + now.getMinutes() / 60) * HOUR_H}px;left:calc(56px + (100% - 56px) / 7 * ${i});width:calc((100% - 56px) / 7)"></div>`;
+    html += `<div class="cal-now" style="top:${CalendarTasks.position(now)}px;left:calc(56px + (100% - 56px) / 7 * ${i});width:calc((100% - 56px) / 7)"></div>`;
   }
   const grid = $("#calGrid"); grid.innerHTML = html;
-  if (!grid.dataset.scrolled) { $("#calScroll").scrollTop = 8 * HOUR_H; grid.dataset.scrolled = 1; }
+  grid.style.height = hours.length * HOUR_H + "px";
+  if (!grid.dataset.scrolled) { $("#calScroll").scrollTop = hours.indexOf(8) * HOUR_H; grid.dataset.scrolled = 1; }
   $$("#calGrid .cal-col").forEach(col => col.onclick = e => {
     if (e.target.closest(".cal-ev")) return;
-    const r = col.getBoundingClientRect(), h = Math.floor((e.clientY - r.top) / HOUR_H * 2) / 2;
-    const s = new Date(col.dataset.day + "T00:00"); s.setMinutes(h * 60);
-    editEvent(null, s);
+    editEvent(null, CalendarTasks.slot(col, e.clientY));
   });
-  $$("#calGrid .cal-ev").forEach(b => b.onclick = () => editEvent(S.cal.find(e => e.id === b.dataset.eid)));
+  $$("#calGrid .cal-ev").forEach(b => b.onclick = () => {
+    if (b.dataset.eid.startsWith("task:")) CalendarTasks.edit(b.dataset.eid);
+    else editEvent(S.cal.find(e => e.id === b.dataset.eid));
+  });
+  CalendarTasks.bindGrid();
   if (!calSel) renderCalSide();
 }
 function renderCalSide() {
   const up = S.cal.filter(e => e.end >= isoLocal(new Date())).slice(0, 6);
-  $("#calSide").innerHTML = `<div class="h4">这周接下来</div>` + (up.length ? up.map(e => `<button class="up-row" data-eid="${e.id}">
+  $("#calSide").innerHTML = `<div class="h4">本周会议</div>` + (up.length ? up.map(e => `<button class="up-row" data-eid="${e.id}">
       <span class="mono">${dayLabel(e.start)} ${e.start.slice(11, 16)}</span><span class="t">${esc(e.title)}</span><span class="hint">${MODE_NAME[e.mode]}</span></button>`).join("")
-    : `<div class="hint" style="margin-top:8px">这周没有安排。点左边的空白时间，或右上角「安排会议」。</div>`) +
-    `<div class="hint" style="margin-top:18px">到时间前会提醒你，点一下就用安排好的名称、人数、语言开始录，不用再临时填。</div>`;
+    : `<div class="hint">暂无即将开始的会议</div>`);
   $$("#calSide [data-eid]").forEach(b => b.onclick = () => editEvent(S.cal.find(e => e.id === b.dataset.eid)));
+  CalendarTasks.list();
 }
 function editEvent(e, start) {
   const s = e ? new Date(e.start) : start || (() => { const d = new Date(); d.setMinutes(d.getMinutes() < 30 ? 30 : 60, 0, 0); return d; })();
@@ -1272,10 +1687,11 @@ function editEvent(e, start) {
     <div class="acts">${near ? `<button class="btn rd" id="ceRec">开始录</button>` : ""}<button class="btn pri" id="ceSave">保存</button><span class="grow"></span>
       ${e ? `<button class="btn gh" id="ceDel">删除</button>` : ""}<button class="btn gh" id="ceClose">取消</button></div>`;
   const pick = (sel, attr) => $$(`${sel} button`).forEach(b => b.onclick = () => $$(`${sel} button`).forEach(x => x.setAttribute("aria-pressed", x === b)));
+  const attendees = Briefing.picker(ev.attendees || []);
   pick("#ceMode"); pick("#ceLang");
   const body = () => ({title: $("#ceTitle").value, start: `${$("#ceDate").value}T${$("#ceStart").value}`, end: `${$("#ceDate").value}T${$("#ceEnd").value}`,
     num_speakers: $("#ceNum").value, mode: $("#ceMode [aria-pressed=true]").dataset.m, language: $("#ceLang [aria-pressed=true]").dataset.l,
-    translate: $("#ceTr").checked, remind: +$("#ceRemind").value, location: $("#ceLoc").value, note: $("#ceNote").value});
+    translate: $("#ceTr").checked, remind: +$("#ceRemind").value, location: $("#ceLoc").value, note: $("#ceNote").value, attendees});
   const save = async () => {
     if (!$("#ceTitle").value.trim()) { $("#ceTitle").focus(); return null; }
     const r = e ? await api(`/api/calendar/${e.id}`, {method: "PUT", body: body()}) : await api("/api/calendar", {method: "POST", body: body()});
@@ -1307,6 +1723,11 @@ function showEventBanner(e) {
 
 /* ---------------- 视频 ---------------- */
 const vplayer = $("#vplayer");
+for (const media of [player, vplayer]) {
+  for (const event of ["play", "pause", "ended", "error", "loadedmetadata"]) {
+    media.addEventListener(event, syncPlaybackControl);
+  }
+}
 const LANG_NAME = {zh: "中文", mixed: "中英混合", en: "英文", ja: "日语", ko: "韩语", yue: "粤语", auto: "自动判断"};
 S.trView = localStorage.getItem("trView") || "both";
 let trTimer;
@@ -1333,8 +1754,10 @@ function subAt(t) {
 }
 let lastSub = -2, lastPara = -2;
 vplayer.ontimeupdate = () => {
+  if (meetingMedia() !== vplayer) return;
   const d = S.detail; if (!d?.subs) return;
   const t = v2a(vplayer.currentTime), i = subAt(t);
+  if (sampleEnd !== null && t >= sampleEnd) { stopPlay(); return; }
   if (i !== lastSub) {
     lastSub = i;
     const x = i >= 0 ? d.subs[i] : null;
@@ -1343,7 +1766,7 @@ vplayer.ontimeupdate = () => {
     $("#vsMeta").textContent = x ? clock(x[0]) : "";
   }
   const ph = $("#playhead"), D = d.duration;
-  if (ph && D) { ph.hidden = false; ph.style.left = t / D * 100 + "%"; }
+  if (ph && D) { ph.hidden = false; positionPlayhead(t); }
   const k = d.paragraphs.findIndex(p => t < p.end);
   if (k !== lastPara) {
     lastPara = k;
@@ -1385,8 +1808,7 @@ function renderNoteLive() {
   b.className = on ? "btn pri" : "btn rd";
   b.innerHTML = on ? `<span class="sq" style="background:var(--bg)"></span>说完了` : `<span class="dot" style="background:#fff"></span>说一句<span class="kbd">${esc((S.state.hotkey?.label || "").replaceAll("+", " "))}</span>`;
   const hk = S.state.hotkey;
-  $("#notesSub").textContent = hk?.ok === false ? `冒出个想法就说两句。常用快捷键都被别的程序占用了，只能点按钮` :
-    `冒出个想法就说两句，我来记、起标题、打标签。在任何窗口按 ${hk?.label || "Ctrl+Alt+Space"} 开始 / 结束`;
+  $("#notesSub").textContent = hk?.ok === false ? "录音快捷键已被其他程序占用" : "";
 }
 async function toggleNote() {
   const mic = $("#fMic")?.value;
@@ -1420,14 +1842,25 @@ async function loadNotes() {
         ${(n.tags || []).map(t => `<span class="tg2">#${esc(t)}</span>`).join(" ")}
         ${n.status === "error" || n.status === "empty" ? `<span class="st bad">${NOTE_STATUS[n.status]}</span>` : ""}</div>
         <p title="${n.orig ? `识别原文：${esc(n.orig)}` : "双击修改"}">${esc(n.text || (busy ? NOTE_STATUS[n.status] + "…" : ""))}</p></div>
-      <span class="acts">${n.audio ? `<button class="btn gh sm" data-act="play">${notePlaying === n.id ? "停止" : "播放"}</button>` : ""}<button class="btn gh sm" data-act="copy">复制</button>
+      <span class="acts">${n.text && !busy ? '<button class="btn sec sm" data-act="explore">发散</button>' : ""}${n.audio ? `<button class="btn gh sm" data-act="play">${notePlaying === n.id ? "停止" : "播放"}</button>` : ""}<button class="btn gh sm" data-act="copy">复制</button>
         ${n.status === "error" || n.status === "empty" ? `<button class="btn gh sm" data-act="retry">重试</button>` : ""}<button class="btn gh sm" data-act="del">删除</button></span></div>`;
   });
   $("#noteList").innerHTML = html;
   $$("#noteList .note").forEach(row => {
     const id = row.dataset.id, n = items.find(x => x.id === id);
+    const explore = row.querySelector('[data-act="explore"]');
+    if (explore) {
+      explore.before(Studio.noteButton("画布", n.text), Studio.noteButton("讨论", n.text));
+      explore.onclick = () => startFromNote(n.text, explore);
+    }
+    const extra=document.createElement("details");
+    extra.className="note-more";
+    extra.innerHTML='<summary aria-label="更多操作" title="更多操作">···</summary>';
+    extra.append(...$$('[data-act="explore"],[data-act="copy"],[data-act="del"]',row));
+    row.querySelector(".acts").append(extra);
     row.querySelector('[data-act="play"]') && (row.querySelector('[data-act="play"]').onclick = () => {
       if (notePlaying === id) { player.pause(); notePlaying = null; return loadNotes(); }
+      delete player.dataset.mid;
       notePlaying = id; player.src = `/api/notes/${encodeURIComponent(id)}/audio`; player.play(); loadNotes();
     });
     row.querySelector('[data-act="copy"]').onclick = () => copyText(n.text).then(() => toast("已复制"));
@@ -1454,47 +1887,33 @@ player.addEventListener("ended", () => { if (notePlaying) { notePlaying = null; 
 /* ---------------- 声纹 & 设置 ---------------- */
 async function loadVoiceprints(silent) {
   S.vp = await api("/api/voiceprints");
+  profileFaces.clear();
+  for (const v of S.vp) {
+    if (Number.isInteger(v.face) && v.face >= 0 && v.face < FACE_COUNT) profileFaces.set(v.name, v.face);
+  }
+  $$("[data-face-name]").forEach(el => {
+    el.style.backgroundPosition = facePosition(faceIndex(el.dataset.faceName));
+  });
   $("#vpNames").innerHTML = S.vp.map(v => `<option value="${esc(v.name)}">`).join("");
+  $$(".vp-choice").forEach(select => {
+    const chosen = select.value;
+    select.innerHTML = voiceprintChoices();
+    select.value = chosen;
+  });
   if (silent && S.page !== "voice") return;
-  $("#vlist").innerHTML = S.vp.length ? `<div class="card">${S.vp.map((v, i) => `<div class="vrow">${avatar(v.name, i)}<span>${esc(v.name)}</span>
-      <span class="mono">${v.count} 段声音</span><span class="acts"><button class="btn gh sm" data-vren="${esc(v.name)}">改名</button><button class="btn gh sm" data-del="${esc(v.name)}">删除</button></span></div>`).join("")}</div>
-      <div class="src-note" style="margin-top:12px">同一个人在越多场会议里被确认，认得越准</div>`
-    : `<div class="card state-card"><h3>还没有声纹</h3><p>会议整理完后，给发言人填上名字，声音就会存进来。</p></div>`;
-  $$("[data-vren]").forEach(b => b.onclick = () => {
-    const old = b.dataset.vren, span = b.closest(".vrow").children[1];
-    const inp = document.createElement("input"); inp.className = "inp"; inp.value = old; inp.maxLength = 30;
-    span.replaceWith(inp); inp.focus(); inp.select();
-    let done = false;
-    const commit = async ok => {
-      if (done) return; done = true;
-      const name = inp.value.trim();
-      if (!ok || !name || name === old) { loadVoiceprints(); return; }
-      const merge = S.vp.some(v => v.name === name);
-      if (merge && !await ask(`把「${old}」合并到「${name}」？`, "两个声纹会合成一个人，过去会议里的名字也会一起改。", "合并")) { loadVoiceprints(); return; }
-      try {
-        const r = await api(`/api/voiceprints/${encodeURIComponent(old)}/rename`, {method: "POST", body: {name}});
-        toast(`${r.merged ? `已合并到 ${name}` : `已改成 ${name}`}${r.meetings ? `，${r.meetings} 场会议里的名字也一起改了` : ""}`);
-        loadMeetings(); if (S.selected) loadDetail(S.selected, true);
-      } finally { loadVoiceprints(); }
-    };
-    inp.onkeydown = e => { if (e.key === "Enter") commit(true); if (e.key === "Escape") commit(false); };
-    inp.onblur = () => commit(true);
-  });
-  $$("[data-del]").forEach(b => b.onclick = async () => {
-    if (!await ask(`删除「${b.dataset.del}」的声纹？`, "以后的会议里不会再自动认出这个人，会显示成“说话人 N”。")) return;
-    await api(`/api/voiceprints/${encodeURIComponent(b.dataset.del)}`, {method: "DELETE"});
-    toast(`已删除 ${b.dataset.del} 的声纹`); loadVoiceprints();
-  });
+  if(S.page==="voice") await People.open();
 }
 let provEditing = null;
 function hasAI() { return !!(S.settings?.providers || []).find(p => p.id === S.settings.active_provider && p.ready); }
 function renderAiSettings(cfg) {
   S.settings = cfg;
+  const active = cfg.providers.find(p => p.id === cfg.active_provider);
+  $("#processingModel").textContent = active?.ready ? "默认模型 · " + active.name + " / " + active.model : "暂无可用的默认模型";
   const list = $("#provList");
   list.innerHTML = cfg.providers.length ? cfg.providers.map(p => `<div class="prov-row ${p.id === cfg.active_provider ? "active" : ""}" data-pid="${esc(p.id)}">
-      <span class="radio" title="用这个"></span>
-      <span><span class="nm">${esc(p.name)}</span><span class="mono">${esc(p.model || "未选模型")}</span></span>
-      ${p.ready ? `<span class="st ok">${esc(p.key_hint)}</span>` : `<span class="st need">未填 Key</span>`}
+      <button class="radio" aria-pressed="${p.id === cfg.active_provider}" aria-label="默认服务：${esc(p.name)}" title="设为默认服务"></button>
+      <span><span class="nm">${esc(p.name)}</span><span class="mono">${esc(p.model || "未选模型")}${p.models?.length > 1 ? ` · ${p.models.length} 个模型` : ""}</span></span>
+      ${p.ready ? `<span class="st ok">${esc(p.key_hint)}</span>` : `<span class="st need">${p.key_hint ? "未选模型" : "未填 Key"}</span>`}
       <button class="btn gh sm" data-edit="${esc(p.id)}">编辑</button></div>`).join("")
     : `<div class="prov-empty">还没有模型服务。点下面「添加模型服务」，选一家填上 API Key。</div>`;
   $$("#provList .prov-row").forEach(r => r.onclick = async e => {
@@ -1539,8 +1958,12 @@ function openProvEdit(pid) {
     <div class="field"><span>API Key</span><input class="inp mono" id="peKey" type="password" autocomplete="off" spellcheck="false"
       placeholder="${p.key_hint ? `已保存（${esc(p.key_hint)}），要换就填新的` : "粘贴 API Key"}">
       ${preset.key_url ? `<span class="hint">在 <span class="mono sel">${esc(preset.key_url)}</span> 创建</span>` : ""}</div>
-    <div class="field"><span>模型</span><div class="row-inline"><input class="inp mono" id="peModel" list="peModels" value="${esc(p.model || "")}" placeholder="${esc(preset.model_hint || "模型名")}" spellcheck="false">
-      <button class="btn sec" id="peList">获取模型列表</button></div><datalist id="peModels">${(preset.models || []).map(m => `<option value="${esc(m)}">`).join("")}</datalist></div>
+    <div class="field"><span>此服务的模型</span><div id="peCatalog"></div>
+      <div class="row-inline"><input class="inp mono" id="peModel" aria-label="模型 ID" list="peModels" placeholder="${esc(preset.model_hint || "输入模型 ID")}" spellcheck="false">
+      <button class="btn sec" id="peAddModel">添加模型</button><button class="btn gh" id="peList">获取模型列表</button></div>
+      <datalist id="peModels">${(preset.models || []).map(m => `<option value="${esc(m)}">`).join("")}</datalist>
+      <select class="inp" id="peRemote" aria-label="从服务返回的模型中添加" hidden></select></div>
+    <details class="provider-more"><summary>高级设置 · 网络与费用</summary>
     <div class="field"><span>网络</span><div class="seg" id="peProxy">
       <button data-v="system">走系统代理</button><button data-v="none">直连</button><button data-v="custom">自定义代理</button></div>
       <input class="inp mono" id="peProxyUrl" placeholder="http://127.0.0.1:10809" value="${proxyMode === "custom" ? esc(p.proxy) : ""}" ${proxyMode === "custom" ? "" : "hidden"}>
@@ -1551,9 +1974,46 @@ function openProvEdit(pid) {
       <label>缓存命中<input class="inp mono" id="peHit" value="${esc(p.price_hit ?? "")}" placeholder="输入价的 1/10"></label>
       <div class="seg" id="peCur"><button data-c="¥">¥</button><button data-c="$">$</button></div></div>
       <span class="hint">${p.price_auto ? "Claude 官方的价格已经内置，不用填。" : "在服务商的价格页能查到。"}不填也会记录 token 用量，只是不显示金额</span></div>
+    </details>
     <div class="acts"><button class="btn pri" id="peSave">保存</button><button class="btn sec" id="peTest">保存并测试</button>
       <span class="grow"></span><button class="btn gh" id="peDel">删除</button><button class="btn gh" id="peClose">收起</button></div>`;
   box.hidden = false;
+  const catalog = (p.models || (p.model ? [{id:p.model, name:p.model}] : [])).map(m => ({...m}));
+  let defaultModel = p.model || "";
+  const modelInput = $("#peModel"), catalogBox = $("#peCatalog");
+  const renderCatalog = () => {
+    catalogBox.innerHTML = catalog.map((m,i) => `<div class="pe-model-row" data-index="${i}">
+      <code>${esc(m.id)}</code><input class="inp" data-alias aria-label="模型 ${esc(m.id)} 的显示名" placeholder="显示名（可选）" value="${m.name === m.id ? "" : esc(m.name)}">
+      <button class="btn gh sm" data-default aria-pressed="${m.id === defaultModel}">${m.id === defaultModel ? "✓ 默认" : "设为默认"}</button>
+      <button class="btn gh sm" data-remove aria-label="移除模型 ${esc(m.id)}">移除</button></div>`).join("");
+  };
+  function addModel(id) {
+    id = id.trim();
+    if (!id) return;
+    if (!catalog.some(m => m.id === id)) catalog.push({id, name:id});
+    if (!defaultModel) defaultModel = id;
+    modelInput.value = ""; renderCatalog();
+  }
+  catalogBox.oninput = e => {
+    if (e.target.hasAttribute("data-alias")) {
+      const m = catalog[Number(e.target.closest("[data-index]").dataset.index)];
+      m.name = e.target.value.trim() || m.id;
+    }
+  };
+  catalogBox.onclick = e => {
+    const button = e.target.closest("button"); if (!button) return;
+    const index = Number(button.closest("[data-index]").dataset.index), id = catalog[index].id;
+    if (button.hasAttribute("data-default")) defaultModel = id;
+    if (button.hasAttribute("data-remove")) {
+      catalog.splice(index,1);
+      if (id === defaultModel) defaultModel = catalog[0]?.id || "";
+    }
+    renderCatalog();
+  };
+  renderCatalog();
+  $("#peAddModel").onclick = () => addModel(modelInput.value);
+  modelInput.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); addModel(modelInput.value); } };
+  $("#peRemote").onchange = e => { addModel(e.target.value); e.target.value = ""; };
   const setMode = v => { $$("#peProxy button").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === v)); $("#peProxyUrl").hidden = v !== "custom"; };
   setMode(proxyMode);
   const setCur = c => $$("#peCur button").forEach(b => b.setAttribute("aria-pressed", b.dataset.c === c));
@@ -1561,8 +2021,9 @@ function openProvEdit(pid) {
   $$("#peCur button").forEach(b => b.onclick = () => setCur(b.dataset.c));
   $$("#peProxy button").forEach(b => b.onclick = () => setMode(b.dataset.v));
   const form = () => {
+    if (modelInput.value.trim()) addModel(modelInput.value);
     const mode = $("#peProxy [aria-pressed=true]").dataset.v;
-    const body = {name: $("#peName").value, base_url: $("#peBase").value, model: $("#peModel").value,
+    const body = {name: $("#peName").value, base_url: $("#peBase").value, model: defaultModel, models:catalog,
                   proxy: mode === "custom" ? $("#peProxyUrl").value.trim() : mode,
                   price_in: $("#pePin").value.trim(), price_out: $("#pePout").value.trim(), price_hit: $("#peHit").value.trim(),
                   currency: $("#peCur [aria-pressed=true]").dataset.c};
@@ -1582,8 +2043,12 @@ function openProvEdit(pid) {
     try {
       await save();
       const r = await api(`/api/providers/${encodeURIComponent(pid)}/models`, {method: "POST"});
+      if (!b.isConnected || provEditing !== pid) return;
       $("#peModels").innerHTML = r.models.map(m => `<option value="${esc(m)}">`).join("");
-      toast(`拿到 ${r.models.length} 个模型，点模型框选择`); $("#peModel").focus();
+      const remote = $("#peRemote");
+      remote.replaceChildren(new Option("选择模型以添加", ""), ...r.models.map(m => new Option(m,m)));
+      remote.hidden = !r.models.length;
+      toast(`获取到 ${r.models.length} 个模型`); (r.models.length ? remote : modelInput).focus();
     } catch { /* api() 已提示 */ }
     finally { b.disabled = false; b.textContent = "获取模型列表"; }
   };
@@ -1673,30 +2138,54 @@ async function loadStorage() {
     toast(`清理了 ${r.meetings} 场会议，腾出 ${fmtBytes(r.freed)}`); loadStorage();
   });
 }
+let savedHotwords, hotSaving=false;
+function hotwordStatus(){
+  const text=$("#hotwords").value;
+  $("#saveHot").disabled=hotSaving || text===savedHotwords;
+  $("#hotStatus").textContent=hotSaving?"保存中…":text===savedHotwords?"已保存 · "+text.split("\n").filter(Boolean).length+" 个热词":"尚未保存";
+}
+$("#hotwords").oninput=hotwordStatus;
 async function loadSettings() {
-  renderHotkey();
-  loadStorage().catch(() => {});
-  loadAccounts().catch(() => {});
-  loadUsage().catch(() => {});
-  loadAgent().catch(() => {});
-  api("/api/mobile").then(renderMobile).catch(() => {});
+  const key=$("#settingsPane > [data-setting]:not([hidden])")?.dataset.setting;
+  if (key==="speech") {
+    const st = S.state;
+    $("#devInfo").textContent = (st.models === "ready" ? st.device === "GPU" ? "显卡加速（NVIDIA）" : "CPU 运行" : "正在加载识别模型") + (st.version ? ` · 版本 ${st.version}` : "");
+    return loadAsrSettings();
+  }
+  if (key==="hotwords") {
+    const box=$("#hotwords");
+    if(hotSaving || (savedHotwords!==undefined && box.value!==savedHotwords))return;
+    box.disabled=true;
+    const h = await api("/api/hotwords");
+    savedHotwords=box.value=h.words.join("\n");
+    box.disabled=false;
+    return hotwordStatus();
+  }
+  if (key==="skills") return refreshSkillLibrary();
+  if (key==="hotkey") return renderHotkey();
+  if (key==="storage") return loadStorage();
+  if (key==="accounts") return loadAccounts();
+  if (key==="usage") return loadUsage();
+  if (key==="agent") return loadAgent();
+  if (key==="mobile") return renderMobile(await api("/api/mobile"));
   const cfg = await api("/api/settings");
   renderAiSettings(cfg);
   $$("#langSeg [data-lang]").forEach(b => b.setAttribute("aria-pressed", b.dataset.lang === cfg.language));
-  const h = await api("/api/hotwords");
-  if (document.activeElement !== $("#hotwords")) $("#hotwords").value = h.words.join("\n");
-  const st = S.state;
-  $("#devInfo").textContent = (st.models === "ready" ? `${st.device === "GPU" ? "显卡加速（NVIDIA）" : "CPU（没有检测到可用显卡，会慢一些）"}` : "正在加载识别模型") + (st.version ? ` · 版本 ${st.version}` : "");
 }
 $$("#langSeg [data-lang]").forEach(b => b.onclick = async () => {
-  await api("/api/settings", {method: "PUT", body: {language: b.dataset.lang}});
+  S.settings = await api("/api/settings", {method: "PUT", body: {language: b.dataset.lang}});
   $$("#langSeg [data-lang]").forEach(x => x.setAttribute("aria-pressed", x === b));
   toast(`识别语言改成了${b.textContent}，新的会议生效`);
 });
 $("#saveHot").onclick = async () => {
-  const words = $("#hotwords").value.split("\n");
-  const r = await api("/api/hotwords", {method: "PUT", body: {words}});
-  toast(`已保存 ${r.words.length} 个热词，下次整理时生效`);
+  const box=$("#hotwords"), text=box.value;
+  hotSaving=true; hotwordStatus();
+  try{
+    const r = await api("/api/hotwords", {method: "PUT", body: {words:text.split("\n")}});
+    savedHotwords=r.words.join("\n");
+    if(box.value===text)box.value=savedHotwords;
+    toast(`已保存 ${r.words.length} 个热词，下次整理时生效`);
+  }finally{hotSaving=false;hotwordStatus()}
 };
 
 /* ---------------- 导入 ---------------- */
@@ -1754,9 +2243,33 @@ $("#pick").onclick = () => $("#fileInput").click();
 $("#fileInput").onchange = e => { upload([...e.target.files]); e.target.value = ""; };
 const drop = $("#drop");
 let uploading = null;
-addEventListener("dragover", e => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); if (!scrim.classList.contains("on")) openImport(); drop.classList.add("over"); } });
-addEventListener("dragleave", e => { if (!e.relatedTarget) drop.classList.remove("over"); });
-addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files.length) upload([...e.dataTransfer.files]); });
+function droppingIntoBrain() {
+  return S.page === "brain" && !scrim.classList.contains("on");
+}
+addEventListener("dragover", e => {
+  if (!e.dataTransfer?.types.includes("Files")) return;
+  e.preventDefault();
+  if (droppingIntoBrain()) {
+    showBrainDropHint();
+    return;
+  }
+  if (!scrim.classList.contains("on")) openImport();
+  drop.classList.add("over");
+});
+function clearDropHints() {
+  drop.classList.remove("over");
+  $("#brDropHint").hidden = true;
+}
+addEventListener("dragleave", e => { if (!e.relatedTarget) clearDropHints(); });
+addEventListener("dragend", clearDropHints);
+addEventListener("drop", e => {
+  const files = [...(e.dataTransfer?.files || [])];
+  clearDropHints();
+  if (!files.length) return;
+  e.preventDefault();
+  if (droppingIntoBrain()) importBrainAudio(files, B.sid);
+  else upload(files);
+});
 let impTarget = "meeting";
 let impLang = "auto";
 const IMP_HINT = {meeting: "会区分发言人、请你给不认识的人起名字，纪要里写决定和待办",
@@ -1811,12 +2324,6 @@ addEventListener("keydown", e => {
   if (e.ctrlKey && k === "j" && S.state.recording) { e.preventDefault(); go("rec"); $("#flashInp").focus(); }
   if (e.ctrlKey && k === "f") { e.preventDefault(); if (S.page !== "video") go("meet"); $("#search").focus(); }
 });
-addEventListener("pywebviewready", () => {
-  $("#wc").hidden = false;
-  $$(".drag").forEach(el => { el.classList.add("pywebview-drag-region"); el.ondblclick = () => window.pywebview.api.toggle_maximize(); });
-  $$("#wc [data-w]").forEach(b => b.onclick = () => window.pywebview.api[b.dataset.w]());
-});
-
 /* ---------------- 启动 ---------------- */
 setMode(mode);
 buildLanes();
@@ -1824,6 +2331,6 @@ connect();
 loadDevices().catch(() => {});
 loadMeetings().catch(() => {});
 loadVoiceprints(true).catch(() => {});
-api("/api/settings").then(c => { S.settings = c; renderRecLang(); }).catch(() => {});
+api("/api/settings").then(c => { S.settings = c; document.dispatchEvent(new Event("settings:loaded")); renderRecLang(); }).catch(() => {});
 renderUpNext(); renderImpTarget();
 api("/api/calendar/now").then(xs => { if (xs[0] && !(xs[0].meetings || []).length) showEventBanner(xs[0]); }).catch(() => {});

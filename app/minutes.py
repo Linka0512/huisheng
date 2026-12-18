@@ -8,10 +8,14 @@
 注意：调用时会把整场会议的文字稿发送给所选的模型服务商。
 """
 import datetime as dt
+import hashlib
 import json
+import threading
+import uuid
 from pathlib import Path
 
 import llm
+import meeting_insights
 from offline_text import PARA_CHARS, join
 
 _ITEM = lambda **props: {  # noqa: E731
@@ -19,24 +23,29 @@ _ITEM = lambda **props: {  # noqa: E731
 _SEC = {"type": "integer", "description": "这件事在会议里开始讨论的秒数，取对应那一行开头的 t 值"}
 CATEGORIES = ["例会", "项目讨论", "评审", "客户沟通", "商务洽谈", "面试", "培训分享", "演讲 / 视频", "头脑风暴", "一对一", "其他"]
 _IMP = {"type": "boolean", "description": "是不是最关键的几条之一（整份纪要里最多三五条为 true），界面上会突出显示"}
+_EVIDENCE = _ITEM(start_sec=_SEC, quote={"type": "string", "description": "从对应行逐字摘录能支持该节点的一小段连续原话，不要改写"})
 DIAGRAM = {
     "type": "object",
     "description": "把摘要的内容结构画成图：中心主题 + 若干分支。分支里是并列的几件事用 list（画成导图）；"
                    "是有先后、因果、步骤的一条链路用 chain（画成逻辑图，按顺序排列）",
     "properties": {
         "root": {"type": "string", "description": "中心主题，不超过 12 个字"},
+        "evidence": _EVIDENCE,
         "branches": {"type": "array", "description": "3 到 6 个分支", "items": {
             "type": "object", "properties": {
                 "label": {"type": "string", "description": "分支名，不超过 10 个字"},
+                "evidence": _EVIDENCE,
+                "item_evidence": {"type": "array", "items": _EVIDENCE, "description": "按 items 顺序为每个子节点给出原话依据"},
                 "kind": {"type": "string", "enum": ["list", "chain"]},
                 "items": {"type": "array", "items": {"type": "string"}, "description": "2 到 5 个短语，每个不超过 16 个字；chain 按先后顺序"},
-            }, "required": ["label", "kind", "items"], "additionalProperties": False}},
+            }, "required": ["label", "evidence", "kind", "items", "item_evidence"], "additionalProperties": False}},
     },
-    "required": ["root", "branches"], "additionalProperties": False,
+    "required": ["root", "evidence", "branches"], "additionalProperties": False,
 }
 SCHEMA = {
     "type": "object",
     "properties": {
+        **meeting_insights.FIELDS,
         "headline": {"type": "string", "description": "一句话结论：这场会最重要的结果，不超过 40 个字"},
         "title": {"type": "string", "description": "给这场会议起的名字，8 到 20 个字，让人一看就知道是哪场会"},
         "category": {"type": "string", "enum": CATEGORIES, "description": "会议类型"},
@@ -61,7 +70,7 @@ SCHEMA = {
                    "items": _ITEM(text={"type": "string"}, important=_IMP, start_sec=_SEC)},
     },
     "required": ["title", "category", "tags", "headline", "summary", "diagram", "chapters", "topics", "decisions",
-                 "todos", "issues"],
+                 "todos", "issues", *meeting_insights.FIELDS],
     "additionalProperties": False,
 }
 
@@ -184,12 +193,25 @@ def flash_notes(meeting_dir):
     return [m for m in marks if m.get("kind") == "闪念" and m.get("text")]
 
 
-def task_text(meeting_dir):
+def task_text(meeting_dir, feedback=""):
     task = _spec(meeting_dir)[1]
+    if kind_of(meeting_dir) != "video":
+        task += meeting_insights.PROMPT
+    task += ("\n摘要按主题用 Markdown 三级小标题（###）和短段落组织，用空行分隔。"
+             "有多项对比、数字或责任分工时，用带表头和分隔行的 Markdown 表格呈现；根据原话填写，缺失项写待确认。"
+             "结构图的每个节点都要对应文字稿中的一行，提供该行的 t 值和逐字原话。")
     notes = flash_notes(meeting_dir)
     if notes:
         task += ("\n\n用户开会时随手记下的问题和补充（[t=秒数] 内容）。请在纪要里体现：会上没有答案的问题放进“问题”，"
                  "补充的信息放进摘要或对应的条目：\n" + "\n".join(f"[t={int(m['start'])}] {m['text']}" for m in notes))
+    if feedback:
+        current = load(meeting_dir)
+        if not current or not current.get("data"):
+            raise MinutesError("没有找到可供修改的纪要")
+        source = json.dumps(current["data"], ensure_ascii=False)
+        task += (f"\n\n当前纪要（含用户保存的编辑）：\n{source}\n\n用户指出的问题：\n{feedback}"
+                 "\n\n请对照文字稿逐项核实并修正这些问题，保留已有的准确内容和时间依据。"
+                 "对原文不足以确认的事项，说明仍待确认。返回完整的新版本。")
     return task
 
 
@@ -230,17 +252,25 @@ def normalize(data):
     return data
 
 
-def generate(meeting_dir, provider, hotwords=""):
+def generate(meeting_dir, provider, hotwords="", feedback=""):
     meeting_dir = Path(meeting_dir)
+    transcript = json.loads((meeting_dir / "result.json").read_text(encoding="utf-8"))
+    source = source_id(transcript)
     _, _, schema = _spec(meeting_dir)
-    task = task_text(meeting_dir)
+    task = task_text(meeting_dir, feedback)
     try:
         data, usage = llm.call(provider, context(meeting_dir, hotwords), [{"role": "user", "content": task}],
                                schema, max_tokens=32000, purpose="纪要", meeting=meeting_dir.name, cache=True)
     except llm.Truncated:
         data, usage = llm.call(provider, context(meeting_dir, hotwords), [{"role": "user", "content": task}],
                                schema, max_tokens=64000, purpose="纪要", meeting=meeting_dir.name, cache=True)
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str) or not data["summary"].strip():
+        raise MinutesError("模型没有返回有效的纪要摘要，请重试")
     data = normalize(data)
+    analysis = meeting_insights.verified(data, transcript) if schema is SCHEMA else {}
+    for field in meeting_insights.FIELDS:
+        data.pop(field, None)
+    data.update(analysis)
     data["title"] = str(data.get("title") or "").strip()[:40]
     data["category"] = data.get("category") if data.get("category") in CATEGORIES else "其他"
     data["tags"] = [str(t).strip()[:12] for t in data["tags"] if str(t).strip()][:6]
@@ -251,10 +281,64 @@ def generate(meeting_dir, provider, hotwords=""):
         "created": dt.datetime.now().isoformat(timespec="seconds"),
         "usage": {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read", "cache_write")},
         "cost": usage["cost"], "currency": usage["currency"], "cost_usd": usage["cost_usd"],
-        "data": data, "task": task,
+        "data": data, "task": task, "source": source,
+        "analysis_source": source if analysis else "",
+        "revision_kind": "按反馈修订" if feedback else "AI 生成",
     }
-    (meeting_dir / "minutes.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 先检查时间轴所需字段，再一次性替换，避免无效回复或写入中断损坏旧纪要。
+    to_marks(out)
+    chapters(out)
+    save(meeting_dir, out)
     return out
+
+
+revision_lock = threading.RLock()
+
+
+def source_id(result):
+    return hashlib.sha256(build_transcript(result).encode()).hexdigest()
+
+
+def revision_id(item):
+    return hashlib.sha256(json.dumps(item, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def revisions(d):
+    with revision_lock:
+        current = load(d)
+        if not current:
+            return []
+        versions = [current]
+        for f in sorted((d / "minutes_history").glob("*.json"), reverse=True):
+            try:
+                item = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(item, dict) and isinstance(item.get("data"), dict) and revision_id(item) != revision_id(current):
+                versions.append(item)
+        return versions
+
+
+def save(meeting_dir, out):
+    target = Path(meeting_dir) / "minutes.json"
+    with revision_lock:
+        previous = load(meeting_dir)
+        if target.exists() and previous is None:
+            raise MinutesError("无法读取当前纪要，已停止覆盖")
+        if previous:
+            history = target.parent / "minutes_history"
+            history.mkdir(exist_ok=True)
+            key = revision_id(previous)
+            if not next(history.glob(f"*-{key}.json"), None):
+                archive = history / f"{dt.datetime.now():%Y%m%d%H%M%S%f}-{key}.json"
+                draft = archive.with_suffix(".tmp")
+                draft.write_bytes(target.read_bytes())
+                draft.replace(archive)
+        out["revision"] = uuid.uuid4().hex
+        out["saved_at"] = dt.datetime.now().isoformat(timespec="seconds")
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(target)
 
 
 def load(meeting_dir):
@@ -282,6 +366,8 @@ def to_marks(minutes):
     for kind, items, key in (("决定", d.get("decisions", []), "text"), ("待办", d.get("todos", []), "task"),
                              ("问题", d.get("issues", []), "text"), ("要点", d.get("key_points", []), "text")):
         for it in items:
+            if not it.get("important") or it.get("start_sec") is None:
+                continue
             text = it[key]
             if kind == "待办" and (it.get("owner") or it.get("due")):
                 text += "（" + " · ".join(x for x in (it.get("owner"), it.get("due")) if x) + "）"

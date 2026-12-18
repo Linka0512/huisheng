@@ -30,6 +30,11 @@ def save(items):
 
 def _clean(body, base=None):
     e = dict(base or {})
+    if "attendees" in body:
+        people = body["attendees"]
+        if not isinstance(people, list) or len(people) > 50 or not all(isinstance(p, str) for p in people):
+            raise ValueError("参会人名单无效")
+        e["attendees"] = list(dict.fromkeys(p.strip()[:60] for p in people if p.strip()))
     for k, typ in FIELDS.items():
         if k not in body:
             continue
@@ -91,6 +96,18 @@ def link_meeting(eid, mid):
                 save(items)
                 return x
     return None
+
+
+def rename_attendee(old, new):
+    with _lock:
+        rows = load()
+        dirty = False
+        for event in rows:
+            if old in event.get("attendees", []):
+                event["attendees"] = list(dict.fromkeys(new if p == old else p for p in event["attendees"]))
+                dirty = True
+        if dirty:
+            save(rows)
 
 
 def delete(eid):

@@ -1,10 +1,23 @@
-"""会声 启动入口：本地服务 + 无边框桌面窗口（pywebview）。
+"""会声 启动入口：本地服务 + 桌面窗口（pywebview）。
 
 python main.py            打开桌面窗口
 python main.py --browser  用浏览器打开（窗口组件不可用时的备选）
 """
 import sys
 from pathlib import Path
+
+# A windowless console is inherited by command-line helpers such as FunASR's
+# ffmpeg probe. With pythonw alone Windows can open a new console for each probe.
+if __name__ == "__main__" and sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe":
+    import subprocess
+    from config import LOG_DIR
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / "app.log").open("a", encoding="utf-8") as log:
+        subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), "-X", "utf8", "-u", *sys.argv],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    sys.exit(0)
 
 # 双击启动时用 pythonw，没有控制台：sys.stdout/stderr 是 None，
 # 模型加载的进度条、日志一写就会让程序直接退出。必须在导入其他模块前接到日志文件上。
@@ -37,26 +50,6 @@ def free_port():
         except OSError:
             continue
     raise RuntimeError("找不到可用端口")
-
-
-class WindowApi:
-    # 属性名以 _ 开头：pywebview 不会把它们暴露给页面，也不会递归遍历
-    def __init__(self):
-        self._window = None
-        self._maximized = False
-
-    def minimize(self):
-        self._window.minimize()
-
-    def toggle_maximize(self):
-        if self._maximized:
-            self._window.restore()
-        else:
-            self._window.maximize()
-        self._maximized = not self._maximized
-
-    def close(self):
-        self._window.destroy()
 
 
 LOGIN_BAR = """(function(){if(document.getElementById('hs-login-bar'))return;
@@ -170,12 +163,10 @@ def main():
         if "--browser" in sys.argv:
             raise RuntimeError("browser mode")
         import webview
-        webview.settings["DRAG_REGION_SELECTOR"] = ".drag"
         server.login_hook = {"open": LOGINS.open, "done": LOGINS.finish}
-        api = WindowApi()
-        api._window = webview.create_window("会声", url, js_api=api, width=1440, height=900,
-                                           min_size=(1280, 800), frameless=True, easy_drag=False,
-                                           background_color="#0F0F0D")
+        window = webview.create_window("会声", url, width=1280, height=800, min_size=(480, 420),
+                                       resizable=True, background_color="#0F0F0D")
+        server.vault.pick_folder = lambda: (window.create_file_dialog(webview.FileDialog.FOLDER) or [""])[0]
         webview.start()
     except Exception as e:  # noqa: BLE001
         print(f"使用浏览器打开（{e}）：{url}")

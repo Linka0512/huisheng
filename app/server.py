@@ -13,6 +13,10 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from contextlib import contextmanager
+from functools import wraps
+from typing import Annotated
+from fastapi import Request
 
 import numpy as np
 import soundfile as sf
@@ -157,6 +161,7 @@ def meeting_summary(d):
         "source": meta.get("source", "record"), "site": meta.get("site", ""),
         "duration": (result or {}).get("duration") or meta.get("duration"),
         "status": status, "stage": j["stage"] if j and status == "processing" else None,
+        "archived": (d / "archive.json").exists(),
         "needs": len(needs_naming(result)) if result and kind_of(meta) == "meeting" else 0, "people": people,
         "kind": kind_of(meta), "screen": bool(meta.get("video_map")), "favorite": d.parent == FAVORITES_DIR, "event": meta.get("event_id", ""),
         "tags": meta.get("tags", []), "category": meta.get("category", ""),
@@ -190,13 +195,21 @@ def preload():
     global db
     try:
         import models
-        models.vad(); models.live_asr(); models.spk()
         db = models.VoiceprintDB()
-        if load_settings()["language"] in ("zh", "mixed"):
-            import numpy as _np
-            from live_asr import recognize_final
-            recognize_final(_np.zeros(16000, _np.float32), "zh")       # 预热实时定稿用的 Paraformer
+        # 录音按钮只依赖 VAD 和实时识别模型。声纹、标点和离线整理模型
+        # 体积较大，延后到后台加载，避免启动窗口长时间停在“加载中”。
+        models.vad(); models.live_asr()
         state.update(models="ready", device="GPU" if "cuda" in models.DEVICE else "CPU")
+        hub.emit({"type": "state", "state": public_state()})
+
+        def warm_secondary():
+            try:
+                models.spk()
+            except Exception:
+                # 声纹识别失败不应阻塞录音和实时转写，使用未命名发言人继续。
+                pass
+
+        threading.Thread(target=warm_secondary, name="warm-secondary-models", daemon=True).start()
     except Exception:  # noqa: BLE001
         state.update(models="error", error=traceback.format_exc())
     hub.emit({"type": "state", "state": public_state()})
@@ -227,6 +240,8 @@ def worker():
         meta = read_meta(d)
         n = meta.get("num_speakers")
         lang = meta.get("language") or load_settings()["language"]
+        import asr_models
+        asr_model = asr_models.selected()
         err = None
         # 这台机器 CPU 偶发不稳定：子进程崩了就自动重试，最多 3 次
         for attempt in range(1, 4):
@@ -234,7 +249,7 @@ def worker():
             try:
                 with open(d / "offline.log", "a" if attempt > 1 else "w", encoding="utf-8") as log:
                     p = subprocess.Popen(
-                        [sys.executable, str(ROOT / "offline_worker.py"), j["audio"], str(d), str(n or ""), lang],
+                        [sys.executable, str(ROOT / "offline_worker.py"), j["audio"], str(d), str(n or ""), lang, asr_model],
                         cwd=str(ROOT), stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
                         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -326,6 +341,10 @@ async def ticker():
             hub.emit({"type": "note_tick", "t": round(nr.elapsed, 1), "level": round(max(nr.levels), 4)})
             if nr.elapsed >= NOTE_MAX_SEC:
                 threading.Thread(target=toggle_note, args=("auto",), daemon=True).start()
+        br = brain_rec.get("recorder")
+        if br and br.running and k % 2 == 0:
+            hub.emit({"type": "brain_tick", "id": brain_rec["id"], "t": round(brain_rec["offset"] + br.elapsed, 1),
+                      "level": round(max(br.levels), 4)})
         r = rec
         if r and r.recorder and r.recorder.running:
             m, s = r.recorder.levels
@@ -373,6 +392,8 @@ def record_start(body: dict = Body(...)):
     with lock:
         if rec:
             raise HTTPException(409, "已经在录音了")
+        if brain_rec:
+            raise HTTPException(409, "脑暴正在听你说话，先在脑暴里点「停」")
         mic, sysd = body.get("mic"), body.get("sys")
         if mic is None and sysd is None:
             raise HTTPException(400, "至少选择一个声音来源")
@@ -529,6 +550,11 @@ def record_flash(body: dict = Body(...)):
     if not text:
         raise HTTPException(400, "写点什么再记")
     t = s.recorder.elapsed
+    if "line" in body:
+        index = body["line"]
+        if body.get("mid") != s.id or type(index) is not int or not 0 <= index < len(s.finals):
+            raise HTTPException(409, "会议或原话已变更，未保存闪念")
+        t = s.finals[index]["start"]
     m = {"start": round(t, 2), "end": round(t + 1, 2), "kind": "闪念", "status": "on", "text": text,
          "source": "user"}
     s.marks.append(m)
@@ -831,9 +857,82 @@ def import_files(files: list[UploadFile] = File(...), target: str = "meeting", l
 
 
 # ================================================================ 会议
+import reading
+import meeting_archive
+
+
+@app.get("/api/reader/search")
+def search_library(q: str):
+    return reading.search(q, all_meeting_dirs(), read_meta, load_result)
+
+
+@app.post("/api/reader/task/{mid}")
+def task_progress(mid: str, body: dict = Body(...)):
+    if not isinstance(body.get("done"), bool):
+        raise HTTPException(400, "待办状态不正确")
+    reading.toggle(mdir(mid), body.get("key"), body["done"])
+    return {"ok": True}
+
+
+def reader_items():
+    for d in all_meeting_dirs():
+        meta = read_meta(d)
+        yield d, dict(id=d.name, title=meta["title"], date=meta["created"],
+                      kind="video" if kind_of(meta) == "video" else "meet")
+
+
+@app.get("/api/reader/tasks")
+def calendar_tasks():
+    return [t for d, item in reader_items() for t in reading.meeting_tasks(d, item)]
+
+
+@app.put("/api/reader/task/{mid}")
+def task_schedule(mid: str, body: dict = Body(...)):
+    reading.schedule(mdir(mid), body.get("key"), body.get("start"), body.get("end"))
+    return {"ok": True}
+
+
+@app.get("/api/reader/home")
+def reading_home():
+    import notes
+    recent, tasks, attention = [], [], []
+    with ai_job_lock:
+        jobs = {k: dict(v) for k, v in ai_jobs.items()}
+    for d, item in reader_items():
+        meta = read_meta(d)
+        if not (d / "archive.json").exists():
+            recent.append(item)
+        job = jobs.get(d.name, {})
+        if job.get("status") in ("error", "running") or meta.get("error"):
+            attention.append(dict(item, text=job.get("error") or job.get("stage") or meta.get("error"),
+                                  tab="read" if job.get("task") == "proofread" else "minutes"))
+        tasks.extend(t for t in reading.meeting_tasks(d, item) if not t["done"])
+    latest = sorted(recent, key=lambda r: r["date"], reverse=True)[:5]
+    ideas = [dict(kind="notes", id=n["id"], title=n.get("title") or n["text"][:30],
+                  date=n["created"]) for n in notes.load() if n.get("text")][:4]
+    return dict(recent=latest, tasks=tasks, attention=attention, ideas=ideas)
+
+
 @app.get("/api/meetings")
 def meetings(q: str = "", kind: str = ""):
     return list_meetings(q, kind)
+
+
+@app.post("/api/meetings/{mid}/archive")
+def archive_meeting(mid: str, body: dict = Body(...)):
+    d = mdir(mid)
+    meta = read_meta(d)
+    if kind_of(meta) != "meeting":
+        raise HTTPException(400, "请选择会议")
+    return meeting_archive.archive(d, meta, body.get("revision"), body.get("selected"))
+
+
+@app.delete("/api/meetings/{mid}/archive")
+def reopen_meeting(mid: str):
+    import minutes
+    with minutes.revision_lock:
+        (mdir(mid) / "archive.json").unlink(missing_ok=True)
+    return {"ok": True}
 
 
 @app.get("/api/meetings/{mid}")
@@ -870,7 +969,7 @@ def meeting(mid: str):
                               "share": round(dur[lab] / total, 3), "known": known,
                               "pending": any(k in pending for k in spks), "spks": spks})
     idx = {lab: i for i, lab in enumerate(labels)}
-    for sent in result["sentences"]:
+    for si, sent in enumerate(result["sentences"]):
         p = idx[result["speakers"][sent["spk"]]["label"]]
         out["segments"].append([p, round(sent["start"], 2), round(sent["end"], 2)])
         paras = out["paragraphs"]
@@ -880,10 +979,13 @@ def meeting(mid: str):
             paras[-1]["orig"] = join(paras[-1]["orig"], orig)
             paras[-1]["zh"] += sent.get("zh", "")
             paras[-1]["fixed"] = paras[-1]["fixed"] or "orig" in sent
+            paras[-1]["last"] = si
+            paras[-1]["edited"] |= bool(sent.get("edited"))
             paras[-1]["end"] = sent["end"]
         else:
             paras.append({"p": p, "start": sent["start"], "end": sent["end"], "text": sent["text"],
-                          "orig": orig, "fixed": "orig" in sent, "zh": sent.get("zh", "")})
+                          "orig": orig, "fixed": "orig" in sent, "zh": sent.get("zh", ""),
+                          "first": si, "last": si, "edited": bool(sent.get("edited"))})
     out["kind"] = kind_of(meta0)
     out["vmap"] = meta0.get("video_map") or []
     if out["kind"] == "video":
@@ -900,8 +1002,25 @@ def meeting(mid: str):
     import offline
     mins = d / "minutes.json"
     out["minutes"] = json.loads(mins.read_text(encoding="utf-8")) if mins.exists() else None
-    out["ai"] = ai_jobs.get(mid) or {"status": "done" if out["minutes"] else "none", "stage": "", "error": ""}
+    if out["minutes"]:
+        from summary_format import as_html
+        import minutes
+        version = out["minutes"].get("source")
+        out["minutes_stale"] = bool(version and version != minutes.source_id(result))
+        analyzed = out["minutes"].get("analysis_source") or version
+        out["analysis_stale"] = bool(analyzed and analyzed != minutes.source_id(result))
+        out["minutes_revision"] = minutes.revision_id(out["minutes"])
+        if out["kind"] == "meeting":
+            out["archive"] = meeting_archive.load(d)
+            out["archive_choices"] = meeting_archive.choices(d, out["minutes"])
+        out["task_state"] = reading.progress(d, out["minutes"]["data"].get("todos", []))
+        out["summary_html"] = as_html(out["minutes"]["data"].get("summary") or "")
+    with ai_job_lock:
+        current_ai = dict(ai_jobs.get(mid) or {})
+    out["ai"] = current_ai or {"status": "done" if out["minutes"] else "none", "stage": "", "error": ""}
     out["proofread"] = result.get("proofread")
+    import proofread
+    out["correction_examples"] = len(proofread.examples(result["sentences"]))
     import minutes as _m
     meta = read_meta(d)
     out["chapters"] = _m.chapters(out["minutes"])
@@ -914,8 +1033,24 @@ def meeting(mid: str):
     out["subs"] = [[round(x["start"], 2), round(x["end"], 2), x["text"], x.get("zh", "")] for x in result["sentences"]]
     if not (d / "marks.json").exists():      # 旧会议第一次打开：补上建议重点
         offline.save_marks(d, offline.suggest_marks(result["sentences"]))
-    out["marks"] = [{**m, "text": offline.mark_text(m, result["sentences"])}
-                    for m in offline.load_marks(d) if m.get("status") != "dismissed"]
+    stored_marks = offline.load_marks(d)
+    # 历史版本把每条纪要都算作重点，并把一句建议延长到后面几句。
+    # 复用已有 id，采纳、忽略和手动标注仍对应原记录。
+    important = {(m["kind"], m["start"], m["text"]) for m in _m.to_marks(out["minutes"])} if out["minutes"] else None
+    suggestions = {(m["kind"], m["start"]): m for m in offline.suggest_marks(result["sentences"])} if any(
+        m.get("status") == "suggested" for m in stored_marks) else {}
+    out["marks"] = []
+    for mark in stored_marks:
+        if mark.get("status") == "dismissed":
+            continue
+        if mark.get("source") == "ai" and important is not None and (mark["kind"], mark["start"], mark["text"]) not in important:
+            continue
+        if mark.get("status") == "suggested" and not mark.get("source"):
+            suggestion = suggestions.get((mark["kind"], mark["start"]))
+            if not suggestion:
+                continue
+            mark = {**mark, **suggestion}
+        out["marks"].append({**mark, "text": offline.mark_text(mark, result["sentences"])})
     for name, key in (("transcript.md", "markdown"), ("transcript.txt", "plain")):
         if (d / name).exists():
             out[key] = (d / name).read_text(encoding="utf-8")
@@ -928,7 +1063,9 @@ def set_speakers(mid: str, body: dict = Body(...)):
     d = mdir(mid)
     if load_result(d) is None:
         raise HTTPException(409, "这场会议还没精校完")
-    offline.name_speakers(d, body.get("names", {}), db, body.get("skip", []))
+    import proofread
+    with proofread.result_lock:
+        offline.name_speakers(d, body.get("names", {}), db, body.get("skip", []))
     hub.emit({"type": "meetings"})
     return meeting(mid)
 
@@ -983,6 +1120,7 @@ def delete_meeting(mid: str):
         shutil.rmtree(d, onexc=_retry) if sys.version_info >= (3, 12) else shutil.rmtree(d, onerror=_retry)
     except OSError as e:
         raise HTTPException(409, f"有文件正被别的程序占用，没删干净：{e.filename or e}。关掉占用它的程序后再试")
+    meeting_sets.forget(mid)
     hub.emit({"type": "meetings"})
     return {"ok": True}
 
@@ -1079,12 +1217,44 @@ def edit_marks(mid: str, body: dict = Body(...)):
 
 @app.post("/api/meetings/{mid}/edit")
 def edit_text(mid: str, body: dict = Body(...)):
-    """改一段文字稿：这段里的几句话合并成一句，用新文字替换。"""
+    import proofread
+    with lock, proofread.result_lock:
+        if _busy(mid):
+            raise HTTPException(409, "正在处理这场会议，完成后再保存修改")
+        return _edit_text(mid, body)
+
+
+def _edit_text(mid, body):
     import offline
+    import proofread
     d = mdir(mid)
     res = load_result(d)
     if res is None:
         raise HTTPException(409, "这场会议还没整理完")
+    if "edits" in body:
+        if not isinstance(body["edits"], list):
+            raise HTTPException(400, "请提交逐句修改")
+        for row in body["edits"]:
+            if not isinstance(row, dict) or type(row.get("index")) is not int or not isinstance(row.get("text"), str):
+                raise HTTPException(400, "句子修改无效")
+            i = row["index"]
+            if not 0 <= i < len(res["sentences"]):
+                raise HTTPException(409, "文字稿已更新，请重新打开这一段")
+            s = res["sentences"][i]
+            if [round(s[k], 2) for k in ("start", "end")] != [row.get("start"), row.get("end")]:
+                raise HTTPException(409, "句子时间已改变，请重新打开这一段")
+            text = row["text"].strip()
+            if text == s["text"]:
+                continue
+            if s["text"] != row.get("before"):
+                raise HTTPException(409, "这句话已有其他修改，请重新打开这一段")
+            s.setdefault("orig", s["text"])
+            s.setdefault("edit_before", s["text"])
+            s.update(text=text, edited=True)
+        proofread.write_result(d / "result.json", res)
+        offline.write_outputs(d)
+        hub.emit({"type": "meetings"})
+        return meeting(mid)
     text = (body.get("text") or "").strip()
     start, end = float(body["start"]), float(body["end"])
     idx = [i for i, x in enumerate(res["sentences"]) if x["start"] >= start - 0.01 and x["end"] <= end + 0.01]
@@ -1092,7 +1262,11 @@ def edit_text(mid: str, body: dict = Body(...)):
         raise HTTPException(404, "没找到这段话")
     first = res["sentences"][idx[0]]
     keep = {**first, "end": res["sentences"][idx[-1]]["end"], "text": text, "edited": True}
-    keep.pop("orig", None)          # 手动改过的以手动为准，不再显示“已校对”
+    keep["orig"] = keep["edit_before"] = ""
+    for i in idx:
+        sent = res["sentences"][i]
+        keep["orig"] = join(keep["orig"], sent.get("orig", sent["text"]))
+        keep["edit_before"] = join(keep["edit_before"], sent.get("edit_before", sent["text"]))
     res["sentences"] = [x for i, x in enumerate(res["sentences"]) if i not in idx[1:]]
     res["sentences"][idx[0]] = keep
     if not text:
@@ -1104,6 +1278,18 @@ def edit_text(mid: str, body: dict = Body(...)):
 
 
 # ---------------- 模型服务商
+_provider_lock = threading.RLock()
+
+
+def serialized_provider_update(fn):
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        with _provider_lock:
+            return fn(*args, **kwargs)
+    return guarded
+
+
+@serialized_provider_update
 def _providers():
     st = load_settings()
     provs = st.get("providers") or {}
@@ -1115,12 +1301,37 @@ def _providers():
     return provs
 
 
-def provider_full(pid):
+def model_catalog(raw):
+    models = list(raw.get("models") or [])
+    default = raw.get("model")
+    if default and not any(m["id"] == default for m in models):
+        models.append({"id": default, "name": default})
+    return models
+
+
+def read_model_catalog(items):
+    if not isinstance(items, list):
+        raise HTTPException(400, "模型目录需要列表")
+    result = {}
+    for item in items:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+            raise HTTPException(400, "请填写模型 ID")
+        mid = item["id"].strip()
+        name = item.get("name", "")
+        if not isinstance(name, str) or mid in result:
+            raise HTTPException(400, "显示名需要文本，模型 ID 不可重复")
+        result[mid] = {"id": mid, "name": name.strip() or mid}
+    return list(result.values())
+
+
+def provider_full(pid, raw=None):
     import llm
-    provs = _providers()
-    if pid not in provs:
+    if raw is None:
+        raw = _providers().get(pid)
+    if raw is None:
         return None
-    raw = provs[pid]
     preset = next((x for x in llm.PRESETS if x["id"] == raw.get("preset", pid)), {})
     p = {"id": pid, "preset": preset.get("id", pid), "protocol": preset.get("protocol", "openai"),
          "name": preset.get("name", pid), "base_url": preset.get("base_url", ""), "proxy": preset.get("proxy", "none"),
@@ -1134,29 +1345,56 @@ def provider_full(pid):
 def active_provider():
     pid = load_settings().get("active_provider")
     p = provider_full(pid) if pid else None
-    return p if p and p.get("api_key") and p.get("model") else None
+    if p and p.get("api_key") and p.get("model"):
+        p["skill_defaults"] = skill_library.prompt_snapshot()
+        return p
 
 
 def public_settings():
     import llm
+    provs = _providers()
     st = load_settings()
     for k in ("ai_key", "ai_model", "ai_proxy", "ai_base_url"):
         st.pop(k, None)
-    provs = _providers()
     out = []
-    for pid in provs:
-        p = provider_full(pid)
+    for pid, raw in provs.items():
+        p = provider_full(pid, raw)
         k = p.get("api_key", "")
         pr = llm.price_of(p, p.get("model"))
         out.append({**{x: p.get(x) for x in ("id", "preset", "name", "protocol", "base_url", "model", "proxy",
                                               "price_in", "price_out", "price_hit", "currency")},
-                    "price_known": bool(pr), "price_auto": bool(pr) and p.get("price_in") in (None, ""),
+                    "models": model_catalog(raw), "price_known": bool(pr), "price_auto": bool(pr) and p.get("price_in") in (None, ""),
                     "key_hint": f"…{k[-4:]}" if k else "", "ready": bool(k and p.get("model"))})
     st["providers"] = out
+    st["models"] = [{"provider": p["id"], "provider_name": p["name"], "model": m["id"], "name": m["name"],
+                     "ready": p["ready"], "default": m["id"] == p["model"]} for p in out for m in p["models"]]
     st["active_provider"] = st.get("active_provider") if st.get("active_provider") in provs else ""
     st["presets"] = llm.PRESETS
     st["system_proxy"] = llm.system_proxy()
     return st
+
+
+@app.get("/api/asr-models")
+def asr_model_status():
+    import asr_models
+    return asr_models.state()
+
+
+@app.post("/api/asr-models/download")
+def download_asr_model():
+    import asr_models
+    return asr_models.start_download()
+
+
+@app.put("/api/asr-models")
+def set_asr_model(body: dict = Body(...)):
+    import asr_models
+    try:
+        return asr_models.select(body.get("model"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/settings")
@@ -1167,6 +1405,10 @@ def get_settings():
 @app.put("/api/settings")
 def put_settings(body: dict = Body(...)):
     upd = {}
+    if "brain_view" in body:
+        if body["brain_view"] not in ("outline", "canvas", "ideas"):
+            raise HTTPException(400, "不支持的脑暴视图")
+        upd["brain_view"] = body["brain_view"]
     if "language" in body:
         if body["language"] not in LANGUAGES:
             raise HTTPException(400, "不支持的语言")
@@ -1183,6 +1425,7 @@ def put_settings(body: dict = Body(...)):
 
 
 @app.post("/api/providers")
+@serialized_provider_update
 def add_provider(body: dict = Body(...)):
     import llm
     preset = next((x for x in llm.PRESETS if x["id"] == body.get("preset")), None)
@@ -1203,12 +1446,31 @@ def add_provider(body: dict = Body(...)):
 
 
 @app.put("/api/providers/{pid}")
+@serialized_provider_update
 def edit_provider(pid: str, body: dict = Body(...)):
     provs = _providers()
     if pid not in provs:
         raise HTTPException(404, "没有这个模型服务")
     raw = provs[pid]
-    for k in ("name", "model", "proxy", "base_url"):
+    if "models" in body or "model" in body:
+        catalog = read_model_catalog(body["models"]) if "models" in body else model_catalog(raw)
+        model_ids = [m["id"] for m in catalog]
+        default = body.get("model", raw.get("model", ""))
+        if not isinstance(default, str):
+            raise HTTPException(400, "默认模型需要模型 ID")
+        default = default.strip()
+        if "models" not in body and not default:
+            catalog = [m for m in catalog if m["id"] != raw.get("model")]
+        if default and default not in model_ids:
+            if "models" not in body:  # 旧界面仅提交默认模型 ID
+                catalog.append({"id": default, "name": default})
+            elif "model" in body:
+                raise HTTPException(400, "默认模型必须在该服务的模型目录中")
+            else:
+                default = ""
+        raw["model"] = default or (catalog[0]["id"] if catalog else "")
+        raw["models"] = catalog
+    for k in ("name", "proxy", "base_url"):
         if k in body:
             raw[k] = (body[k] or "").strip()
     for k in ("price_in", "price_out", "price_hit"):
@@ -1236,6 +1498,7 @@ def edit_provider(pid: str, body: dict = Body(...)):
 
 
 @app.delete("/api/providers/{pid}")
+@serialized_provider_update
 def del_provider(pid: str):
     provs = _providers()
     provs.pop(pid, None)
@@ -1276,58 +1539,117 @@ def provider_models(pid: str):
 
 # ---------------- AI 流水线：校对 → 纪要
 ai_jobs = {}            # 会议 id -> {"status": running|error|done, "stage": str, "error": str}
+ai_job_lock = threading.RLock()
+def ai_job_running(mid):
+    with ai_job_lock:
+        return ai_jobs.get(mid, {}).get("status") == "running"
 
 
-def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False):
+def set_ai_job(mid, expected_run=None, **fields):
+    with ai_job_lock:
+        job = dict(ai_jobs.get(mid) or {})
+        if expected_run is not None and job.get("run_id") != expected_run:
+            return None
+        job.update(fields)
+        ai_jobs[mid] = job
+        return dict(job)
+
+
+def run_ai(mid, do_proofread=False, do_minutes=True, do_translate=False, feedback="", similar_words=False, retry_run=""):
     import llm
     import minutes
     import offline
     import proofread
     d = meeting_path(mid)
     p = active_provider()
-    if not p or load_result(d) is None or ai_jobs.get(mid, {}).get("status") == "running":
+    if not p or load_result(d) is None:
         return False
     title = read_meta(d)["title"]
-    ai_jobs[mid] = {"status": "running", "stage": "准备中", "error": ""}
+    with ai_job_lock:
+        previous = ai_jobs.get(mid, {})
+        if retry_run:
+            if (previous.get("run_id") != retry_run or previous.get("task") != "proofread"
+                    or previous.get("status") not in ("running", "error")):
+                return False
+            similar_words = previous["similar_words"]
+            do_minutes = previous["then_minutes"]
+            do_translate = previous["then_translate"]
+        elif ai_job_running(mid):
+            return False
+        now = time.time()
+        run_id = f"{mid}:{time.time_ns()}"
+        ai_jobs[mid] = {"status": "running", "task": "proofread" if do_proofread else "translate" if do_translate else "minutes",
+                        "stage": "准备中", "error": "",
+                        "started_at": now, "updated_at": now, "finished_at": None,
+                        "run_id": run_id, "similar_words": similar_words,
+                        "then_minutes": do_minutes, "then_translate": do_translate}
 
-    def stage(t):
-        ai_jobs[mid]["stage"] = t
-        hub.emit({"type": "minutes", "id": mid, "status": "running", "stage": t})
+    class Superseded(Exception):
+        pass
+
+    @contextmanager
+    def active_run():
+        with ai_job_lock:
+            if ai_jobs[mid]["run_id"] != run_id:
+                raise Superseded()
+            yield
+
+    def stage(t, task=None):
+        with active_run():
+            job = ai_jobs[mid]
+            job.update(stage=t, updated_at=time.time())
+            if task:
+                job["task"] = task
+            hub.emit({"type": "minutes", "id": mid, **job})
 
     def work():
-        words = " ".join(get_hotwords()["words"])
         msg = []
+        proof_error = ""
         try:
+            words = " ".join(get_hotwords()["words"])
             if do_proofread:
                 stage("AI 校对文字稿")
                 try:
-                    n, _ = proofread.proofread(d, p, words, progress=stage)
-                    offline.write_outputs(d)
+                    n, _ = proofread.proofread(d, p, words, progress=stage, similar_words=similar_words,
+                                               commit_guard=active_run)
+                    with active_run():
+                        offline.write_outputs(d)
                     msg.append(f"校对改了 {n} 处")
                 except llm.LLMError as e:     # 校对失败不影响翻译和纪要
+                    if not do_minutes and not do_translate:
+                        raise
+                    proof_error = str(e)
                     msg.append(f"校对没做成（{e}）")
             if do_translate:
                 import translate
-                stage("翻译成中文")
+                stage("翻译成中文", "translate")
                 n = translate.translate(d, p, words, progress=stage,
                                         on_batch=lambda items: hub.emit({"type": "translation", "id": mid, "items": items}))
                 offline.write_outputs(d)
                 msg.append(f"翻译了 {n} 句")
             if do_minutes:
-                stage("生成纪要")
-                m = minutes.generate(d, p, words)
+                stage("按反馈修订纪要" if feedback else "生成纪要", "minutes")
+                m = minutes.generate(d, p, words, feedback=feedback)
                 marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
                 offline.save_marks(d, marks + minutes.to_marks(m))
                 renamed = apply_meeting_info(d, m["data"])
                 offline.write_outputs(d)
                 msg.append(f"纪要生成好了，会议名改成了「{renamed}」" if renamed else "纪要生成好了")
-            ai_jobs[mid] = {"status": "done", "stage": "", "error": ""}
-            hub.emit({"type": "minutes", "id": mid, "status": "done", "title": title, "note": "，".join(msg)})
+            if proof_error:
+                with active_run():
+                    ai_jobs[mid].update(status="error", task="proofread", stage="", error=proof_error,
+                                        then_minutes=False, then_translate=False, finished_at=time.time())
+                    hub.emit({"type": "minutes", "id": mid, "status": "error", "error": proof_error})
+            elif set_ai_job(mid, expected_run=run_id, status="done", stage="", error="", updated_at=time.time(), finished_at=time.time()):
+                hub.emit({"type": "minutes", "id": mid, "status": "done", "title": title, "note": "，".join(msg),
+                          "revised": bool(feedback)})
+        except Superseded:
+            return
         except Exception as e:  # noqa: BLE001
             err = str(e) if isinstance(e, llm.LLMError) else f"AI 处理失败：{e}"
             traceback.print_exc()
-            ai_jobs[mid] = {"status": "error", "stage": "", "error": err}
-            hub.emit({"type": "minutes", "id": mid, "status": "error", "error": err})
+            if set_ai_job(mid, expected_run=run_id, status="error", stage="", error=err, updated_at=time.time(), finished_at=time.time()):
+                hub.emit({"type": "minutes", "id": mid, "status": "error", "error": err})
         hub.emit({"type": "meetings"})
 
     threading.Thread(target=work, daemon=True).start()
@@ -1422,7 +1744,7 @@ def pick_region(body: dict = Body(...)):
 def _busy(mid):
     j = job_for(mid)
     return (rec and rec.id == mid) or (j and j["status"] in ("queued", "running", "downloading")) or \
-        ai_jobs.get(mid, {}).get("status") == "running"
+        ai_job_running(mid)
 
 
 @app.post("/api/meetings/{mid}/favorite")
@@ -1505,24 +1827,47 @@ def storage_clean(body: dict = Body(...)):
 
 
 # ---------------- 纪要编辑
+@app.get("/api/meetings/{mid}/minutes/history")
+def minutes_history(mid: str):
+    import minutes
+    return [{"id": minutes.revision_id(m), "at": m.get("saved_at") or m.get("edited") or m.get("created"),
+             "kind": m.get("revision_kind") or "原有纪要", "data": m["data"]}
+            for m in minutes.revisions(mdir(mid))]
+
+
 @app.put("/api/meetings/{mid}/minutes")
 def edit_minutes(mid: str, body: dict = Body(...)):
     """手动改纪要：整份替换 data（摘要、各条内容可增删改），重新生成重点和导出文件。"""
     import minutes
     import offline
     d = mdir(mid)
-    m = minutes.load(d)
-    if not m:
-        raise HTTPException(409, "这场会议还没有纪要")
     data = body.get("data")
-    if not isinstance(data, dict):
+    restore = body.get("restore")
+    if not restore and not isinstance(data, dict):
         raise HTTPException(400, "纪要格式不对")
-    m["data"] = minutes.normalize({**m["data"], **data})
-    m["edited"] = dt.datetime.now().isoformat(timespec="seconds")
-    (d / "minutes.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
-    marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
-    offline.save_marks(d, marks + minutes.to_marks(m))
-    offline.write_outputs(d)
+    with lock, ai_job_lock, minutes.revision_lock:
+        if _busy(mid):
+            raise HTTPException(409, "正在进行 AI 处理，请稍后再保存")
+        m = minutes.load(d)
+        if not m:
+            raise HTTPException(409, "这场会议还没有纪要")
+        if body.get("revision") and minutes.revision_id(m) != body["revision"]:
+            raise HTTPException(409, "纪要已更新，请刷新后再操作")
+        if restore:
+            m = next((item for item in minutes.revisions(d)[1:] if minutes.revision_id(item) == restore), None)
+            if not m:
+                raise HTTPException(409, "该版本不可用，请刷新版本列表")
+            m["revision_kind"] = "恢复历史版本"
+        else:
+            m["data"] = minutes.normalize({**m["data"], **data})
+            m["revision_kind"] = "手动编辑"
+        m["edited"] = dt.datetime.now().isoformat(timespec="seconds")
+        marks = [x for x in offline.load_marks(d) if x.get("kind") in ("手动", "闪念")]
+        marks += minutes.to_marks(m)
+        minutes.save(d, m)
+        offline.save_marks(d, marks)
+        write_meta(d, summary=(m["data"].get("summary") or "")[:300])
+        offline.write_outputs(d)
     return meeting(mid)
 
 
@@ -1606,19 +1951,26 @@ def export_minutes(mid: str, body: dict = Body(...)):
         raise HTTPException(409, "这场会议还没有纪要")
     kind = body.get("kind")
     name = safe_name(read_meta(d)["title"], "会议") + " 纪要"
+    scope = body.get("scope")
+    if scope is not None:
+        if not isinstance(scope, dict) or not isinstance(scope.get("sections"), list):
+            raise HTTPException(400, "导出范围无效")
+        name = (name if "title" in scope["sections"] else "会议纪要") + " 选段"
     try:
         if kind == "md_text":
-            return {"text": export.markdown(d)}
+            return {"text": export.markdown(d, scope)}
         if kind == "md":
             path = d / f"{name}.md"
-            path.write_text(export.markdown(d), encoding="utf-8")
+            path.write_text(export.markdown(d, scope), encoding="utf-8")
         elif kind in ("image", "copy_image"):
-            path = export.image(d, d / f"{name}.png")
+            path = export.image(d, d / f"{name}.png", scope)
             if kind == "copy_image":
                 export.copy_image_to_clipboard(path)
                 return {"ok": True, "path": str(path)}
         else:
             raise HTTPException(400, "不支持的导出格式")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     except export.ExportError as e:
         raise HTTPException(500, str(e)) from e
     if body.get("reveal", True):
@@ -1786,6 +2138,608 @@ def video_logout(site: str):
     return video_accounts()
 
 
+# ---------------- 脑暴
+brain_rec = {}            # 正在听的脑暴：{"id", "recorder", "live", "offset"}
+brain_busy = {}           # 脑暴 id -> 正在整理
+brain_last = {}           # 脑暴 id -> 最后一句话的时间
+brain_importing = set()   # 导入的整段音频占用该会话的时间轴
+BRAIN_AUTO_PAUSE = 8      # 停下来多少秒自动整理一轮
+BRAIN_AUTO_CHARS = 30     # 至少新说了这么多字才自动整理
+BRAIN_AUTO_FORCE = 400    # 一直在说、攒了这么多字也整理一轮
+
+
+def _brain_public(sid):
+    import brainstorm
+    import divergence
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    s["listening"] = brain_rec.get("id") == sid
+    s["importing"] = sid in brain_importing
+    s["organizing"] = bool(brain_busy.get(sid))
+    s["table_running"] = brainstorm.table_running(s)
+    if any("skill_id" not in x and x.get("skill") for x in s.get("table_seats", [])):
+        from skill_library import link_legacy_seats
+        link_legacy_seats(s["table_seats"])
+    s.setdefault("kind", "brainstorm")
+    s.setdefault("table_marks", [])
+    s.setdefault("records", [])
+    s.setdefault("table_host", {})
+    s.setdefault("table_rounds", {})
+    s.setdefault("auto", False)
+    s["pending"] = brainstorm.pending_chars(s)
+    s["divergence"] = divergence.snapshot(s)
+    s["diverging"] = sid in divergence.busy
+    return s
+
+
+def _brain_emit(sid):
+    try:
+        hub.emit({"type": "brain", "session": _brain_public(sid)})
+    except HTTPException:
+        pass
+
+
+def brain_organize(sid, manual=False):
+    """在后台整理一轮。正在整理时直接返回 False。"""
+    import brainstorm
+    import llm
+    p = active_provider()
+    if not p:
+        if manual:
+            raise HTTPException(400, "还没有可用的 AI 模型，请先到设置里添加并填好 API Key")
+        return False
+    if brain_busy.get(sid):
+        return False
+    brain_busy[sid] = True
+    _brain_emit(sid)
+
+    def work():
+        try:
+            brainstorm.organize(sid, p)
+        except llm.LLMError as e:
+            hub.emit({"type": "brain_error", "id": sid, "error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            hub.emit({"type": "brain_error", "id": sid, "error": f"整理失败：{e}"})
+        finally:
+            brain_busy[sid] = False
+            _brain_emit(sid)
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def brain_watch():
+    """自动整理：说话停下来几秒、或者一直说攒够了字，就整理一轮。"""
+    import brainstorm
+    while True:
+        time.sleep(1.5)
+        sid = brain_rec.get("id")
+        if not sid or brain_busy.get(sid):
+            continue
+        s = brainstorm.load(sid)
+        if not s or not s.get("auto") or not active_provider():
+            continue
+        n = brainstorm.pending_chars(s)
+        quiet = time.time() - brain_last.get(sid, time.time())
+        if (n >= BRAIN_AUTO_CHARS and quiet >= BRAIN_AUTO_PAUSE) or n >= BRAIN_AUTO_FORCE:
+            brain_organize(sid)
+
+
+threading.Thread(target=brain_watch, daemon=True).start()
+
+
+@app.get("/api/brain")
+def brain_list(kind: str = ""):
+    import brainstorm
+    if kind not in ("", "brainstorm", "roundtable"):
+        raise HTTPException(400, "未知记录类型")
+    return brainstorm.listing(kind)
+
+
+@app.post("/api/brain")
+def brain_new(body: dict = Body(default={})):
+    import brainstorm
+    kind = body.get("kind", "brainstorm")
+    if kind not in ("brainstorm", "roundtable"):
+        raise HTTPException(400, "未知记录类型")
+    s = brainstorm.new(safe_name(body.get("title"), ""), kind, body.get("roster_from"))
+    if kind == "brainstorm" and isinstance(body.get("seed"), str) and body["seed"].strip():
+        brainstorm.add_line(s["id"], body["seed"], src="text")
+    return _brain_public(s["id"])
+
+
+@app.get("/api/brain/{sid}")
+def brain_get(sid: str):
+    return _brain_public(sid)
+
+
+@app.delete("/api/brain/{sid}")
+def brain_del(sid: str):
+    import brainstorm
+    import divergence
+    import roundtable_host
+    with lock, brainstorm._lock:
+        if (brain_rec.get("id") == sid or sid in brain_importing or brain_busy.get(sid)
+                or sid in divergence.busy or any(k[0] == sid for k in roundtable_host.summarizing)):
+            raise HTTPException(409, "正在录音、导入或整理，结束后才能删除")
+        try:
+            brainstorm.delete(sid)
+        except KeyError:
+            raise HTTPException(404, "讨论已不存在")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.put("/api/brain/{sid}")
+def brain_edit(sid: str, body: dict = Body(...)):
+    import brainstorm
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    if "title" in body:
+        brainstorm.update_fields(sid, title=safe_name(body["title"], "")[:24], title_by="user")
+    if "auto" in body:
+        brainstorm.update_fields(sid, auto=bool(body["auto"]))
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/listen")
+def brain_listen(sid: str, body: dict = Body(default={})):
+    """开始 / 停止听。"""
+    with lock:
+        if sid in brain_importing and body.get("on", True):
+            raise HTTPException(409, "正在导入音频，完成后可以接着说")
+        return _brain_listen(sid, body)
+
+
+def _brain_listen(sid, body):
+    import brainstorm
+    from live_asr import LiveTranscriber
+    if not body.get("on", True):
+        if brain_rec.get("id") == sid:
+            brain_stop()
+        return _brain_public(sid)
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    if state["models"] != "ready":
+        raise HTTPException(409, "识别模型还在加载，请稍等")
+    if rec:
+        raise HTTPException(409, "正在录会议，先停掉会议录音")
+    if brain_rec:
+        if brain_rec["id"] == sid:
+            return _brain_public(sid)
+        brain_stop()
+    mic = body.get("mic") if body.get("mic") is not None else note_mic()
+    if mic is None:
+        raise HTTPException(400, "没有找到麦克风")
+    offset = float(s.get("recorded") or 0)
+    lang = load_settings()["language"]
+
+    def on_partial(p):
+        hub.emit({"type": "brain_partial", "id": sid, "partial": p and {"text": p["text"], "t": offset + p["start"]}})
+
+    def on_final(seg):
+        ln = brainstorm.add_line(sid, seg["text"], offset + seg["start"])
+        brain_last[sid] = time.time()
+        if ln:
+            hub.emit({"type": "brain_line", "id": sid, "line": ln})
+
+    live = LiveTranscriber(db, on_partial, on_final, language=LANGUAGES[lang][0], max_speakers=1)
+    audio_n = s.get("audio_n", 0) + 1
+    brainstorm.update_fields(sid, audio_n=audio_n)
+    r = Recorder(brainstorm.DIR / sid / f"audio_{audio_n}.wav", mic, None, on_audio=live.feed)
+    try:
+        r.start()
+    except Exception as e:  # noqa: BLE001
+        live.close()
+        raise HTTPException(500, f"麦克风打不开：{e}") from e
+    brain_rec.update(id=sid, recorder=r, live=live, offset=offset)
+    brain_last[sid] = time.time()
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+def brain_stop():
+    import brainstorm
+    if not brain_rec:
+        return
+    sid, r, live, offset = brain_rec["id"], brain_rec["recorder"], brain_rec["live"], brain_rec["offset"]
+    brain_rec.clear()
+    r.stop()
+    brainstorm.update_fields(sid, recorded=round(offset + r.elapsed, 1))
+
+    def finish():
+        live.close()                     # 把最后一句认完
+        brain_last[sid] = time.time() - BRAIN_AUTO_PAUSE
+        _brain_emit(sid)
+        session = brainstorm.load(sid)
+        if session and session.get("auto") and active_provider() and brainstorm.pending_chars(session) >= 1:
+            brain_organize(sid)
+    threading.Thread(target=finish, daemon=True).start()
+    _brain_emit(sid)
+
+
+@app.post("/api/brain/{sid}/import")
+def brain_import(sid: str, file: UploadFile = File(...)):
+    import brainstorm
+    import subprocess
+    import tempfile
+
+    with lock:
+        if not brainstorm.load(sid):
+            raise HTTPException(404, "没有这次脑暴")
+        if brain_rec.get("id") == sid:
+            raise HTTPException(409, "请先停止这次脑暴的录音，再导入音频")
+        if sid in brain_importing:
+            raise HTTPException(409, "这次脑暴正在导入音频")
+        brain_importing.add(sid)
+    try:
+        _brain_emit(sid)
+        with tempfile.TemporaryDirectory(dir=brainstorm.DIR) as tmp:
+            name = Path(file.filename or "录音").name
+            ext = Path(name).suffix.lower()
+            audio_types = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".amr",
+                           ".3gp", ".silk", ".caf", ".mp4", ".mov", ".wma", ".webm", ".aiff", ".m4b"}
+            source = Path(tmp) / ("source" + (ext if ext in audio_types else ".bin"))
+            with source.open("wb") as f:
+                shutil.copyfileobj(file.file, f)
+            if not source.stat().st_size:
+                raise HTTPException(400, "音频文件为空")
+            output = Path(tmp) / "transcription.json"
+            language = LANGUAGES.get(load_settings()["language"], ("auto",))[0]
+            proc = subprocess.run([sys.executable, str(ROOT / "brain_audio.py"), str(source),
+                                   str(output), language], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if proc.returncode or not output.exists():
+                raise HTTPException(500, "本地转写进程意外退出，请重试")
+            result = json.loads(output.read_text(encoding="utf-8"))
+            if "error" in result:
+                raise HTTPException(422, f"音频转写失败：{result['error']}")
+            try:
+                brainstorm.append_import(sid, source, name, result)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "这次脑暴已被删除") from exc
+    finally:
+        with lock:
+            brain_importing.discard(sid)
+        _brain_emit(sid)
+    if (brainstorm.load(sid) or {}).get("auto") and active_provider():
+        brain_organize(sid)
+    return {"lines": len(result["segments"])}
+
+
+@app.post("/api/brain/{sid}/roundtable/messages")
+def brain_roundtable_message(sid: str, body: dict = Body(...)):
+    import brainstorm
+    text, request_id = body.get("text"), body.get("request_id")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(400, "请输入发言内容")
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise HTTPException(400, "缺少发言编号")
+    try:
+        brainstorm.table_message(sid, text.strip(), request_id)
+    except KeyError:
+        raise HTTPException(404, "没有这次脑暴")
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+def table_skill(member):
+    key = member.get("skill_id") or ""
+    text = member.get("skill", "")
+    if not isinstance(key, str) or not isinstance(text, str):
+        raise HTTPException(400, "请从设置的 Skill 库选择指令")
+    if key:
+        from skill_library import get_skill
+        entry = get_skill(key)
+        if entry:
+            text = entry["instructions"]
+        elif not text:
+            raise HTTPException(400, "所选 Skill 已移除，请重新选择")
+    return {"skill_id": key, "skill": text}
+
+
+def resolve_table_host(config):
+    if not config:
+        return active_provider()
+    if not isinstance(config, dict) or not isinstance(config.get("provider"), str):
+        raise HTTPException(400, "请选择主持人模型服务")
+    provider = provider_full(config["provider"])
+    model = config.get("model")
+    if not provider or not provider.get("api_key") or not isinstance(model, str) or not model.strip():
+        raise HTTPException(400, "主持人模型不可用，请检查设置")
+    return {**provider, "model": model.strip(), **table_skill(config)}
+
+
+def discussion_options(body):
+    from roundtable_agents import MODES
+    scope = body.get("scope", None if "memory" in body else "当前分支")
+    mode = body.get("mode", "自由发散")
+    materials = body.get("materials", [])
+    if scope not in (None, "仅本轮", "当前分支", "全部讨论"):
+        raise HTTPException(400, "请选择有效的讨论范围")
+    if not isinstance(mode, str) or mode not in MODES:
+        raise HTTPException(400, "请选择有效的讨论方式")
+    if not isinstance(materials, list) or any(not isinstance(x, str) for x in materials) or sum(map(len, materials)) > 48000:
+        raise HTTPException(400, "讨论材料需为文本，且总字数不超过 48000")
+    memory = body.get("memory", True) if scope is None else scope != "仅本轮"
+    if type(memory) is not bool:
+        raise HTTPException(400, "记忆设置无效")
+    return memory, {"scope": scope, "mode": mode, "materials": [x.strip() for x in materials if x.strip()]}
+
+
+@app.post("/api/brain/{sid}/preview")
+def discussion_preview(sid: str, body: dict = Body(...)):
+    import brainstorm
+    import roundtable_agents
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这场讨论")
+    memory, options = discussion_options(body)
+    brainstorm.prepare_turn(s, str(body.get("topic") or "").strip(), memory, options)
+    data, _ = roundtable_agents.context(s, "independent")
+    parts = ["讨论方式：" + data["讨论方式"]]
+    for key, value in data.items():
+        if not value or key in ("发言", "讨论方式"):
+            continue
+        if key == "其他分支的公开发言":
+            for branch in value:
+                parts.append("其他分支：" + branch["分支"] + "\n" + "\n".join(
+                    x["发言人"] + "：" + x["内容"] for x in branch["发言"]))
+        elif isinstance(value, list) and all(isinstance(x, str) for x in value):
+            parts.append(key + "：\n" + "\n".join(value))
+        else:
+            parts.append(key + "：" + (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)))
+    parts.extend(x["发言人"] + "：" + x["内容"] for x in data["发言"])
+    return {"text": "\n\n".join(parts)}
+
+
+@app.post("/api/brain/{sid}/records")
+def discussion_record(sid: str, body: dict = Body(...)):
+    import brainstorm
+    with brainstorm._lock:
+        s = brainstorm.load(sid)
+        if not s:
+            raise HTTPException(404, "没有这场讨论")
+        records = s.setdefault("records", [])
+        if "remove" in body:
+            s["records"] = [r for r in records if r["id"] != body["remove"]]
+        else:
+            text = body.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise HTTPException(400, "请输入记录内容")
+            records.append({"id": brainstorm._id(s, "r"), "text": text.strip(), "turn": s.get("table_round", 0)})
+        brainstorm.save(s)
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/roundtable")
+def brain_roundtable(sid: str, body: dict = Body(...)):
+    import brainstorm
+    import roundtable_agents
+    import uuid
+    seats = body.get("seats")
+    if not isinstance(seats, list):
+        raise HTTPException(400, "席位配置无效")
+    start = body.get("start") is True
+    memory, options = discussion_options(body)
+    participants = []
+    roster = []
+    used = set()
+    for item in seats:
+        if not isinstance(item, dict) or not isinstance(item.get("provider"), str):
+            raise HTTPException(400, "请选择模型服务")
+        role = item.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise HTTPException(400, "请给每个席位填写人设或角度")
+        pid = item["provider"]
+        p = provider_full(pid)
+        enabled, speak = item.get("enabled", True), item.get("speak", True)
+        if type(enabled) is not bool or type(speak) is not bool:
+            raise HTTPException(400, "席位状态无效")
+        model = item.get("model", (p or {}).get("model", ""))
+        if not isinstance(model, str) or not model.strip():
+            raise HTTPException(400, "请填写模型名称")
+        identity = item.get("id") or uuid.uuid4().hex
+        if not isinstance(identity, str) or identity in used:
+            raise HTTPException(400, "席位编号重复或无效")
+        used.add(identity)
+        seat = {"id": identity, "provider": pid, "role": role.strip(), "model": model.strip(), **table_skill(item),
+                "enabled": enabled, "speak": speak}
+        roster.append(seat)
+        if start and enabled and speak:
+            if not p or not p.get("api_key"):
+                raise HTTPException(400, "发言席位的模型服务不可用，请检查设置")
+            p["model"] = model.strip()
+            participants.append((seat, p))
+    if start and not participants:
+        raise HTTPException(400, "请至少选择一个在桌席位发言")
+    config = body.get("host", (brainstorm.load(sid) or {}).get("table_host_config"))
+    host = resolve_table_host(config) if start or config else None
+    if start and host is None:
+        host = participants[0][1]
+    host_spec = {"provider": host["id"], "model": host["model"], "skill_id": host.get("skill_id", ""),
+                 "skill": host.get("skill", "")} if host else {}
+    saved_host = host_spec if config else {}
+    try:
+        brainstorm.configure_table(sid, roster, str(body.get("topic") or "").strip(), start, memory, saved_host, host_spec, options)
+    except KeyError:
+        raise HTTPException(404, "没有这次脑暴")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if start:
+        try:
+            threading.Thread(target=roundtable_agents.run_round, args=(sid, participants, host, _brain_emit), daemon=True).start()
+        except RuntimeError as exc:
+            with brainstorm._lock:
+                brainstorm.round_active.discard(sid)
+            _brain_emit(sid)
+            raise HTTPException(503, "暂时无法启动讨论，请重试") from exc
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/divergence")
+def brain_divergence(sid: str, body: dict = Body(...)):
+    import divergence
+    import llm
+    try:
+        if body.get("op") in ("generate", "review", "explore"):
+            provider = active_provider()
+            if not provider:
+                raise HTTPException(400, "请先在设置中选择可用的 AI 模型")
+            if body.get("op") == "review":
+                import idea_review
+                idea_review.analyze(sid, provider)
+            else:
+                divergence.generate(sid, body, provider)
+        else:
+            divergence.mutate(sid, body)
+    except KeyError as exc:
+        raise HTTPException(404, "没有这次脑暴或缺少必要字段") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except llm.LLMError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    finally:
+        _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.get("/api/brain/{sid}/connections")
+def historical_connections(sid: str):
+    import brainstorm
+    import idea_review
+    session = brainstorm.load(sid)
+    if not session:
+        raise HTTPException(404, "记录不存在")
+    return idea_review.connections(session, all_meeting_dirs())
+
+
+@app.get("/api/brain/{sid}/review/source")
+def review_source(sid: str, finding: int, citation: int):
+    import idea_review
+    try:
+        return idea_review.locate(sid, finding, citation)
+    except (IndexError, KeyError) as exc:
+        raise HTTPException(404, "未找到这条引用") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/brain/{sid}/organize")
+def brain_organize_now(sid: str):
+    import brainstorm
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    if not s["lines"] and not s.get("meeting_refs") and not s["nodes"] and not s.get("divergence", {}).get("ideas"):
+        raise HTTPException(400, "还没有内容，先说几句")
+    if not brain_organize(sid, manual=True):
+        raise HTTPException(409, "正在整理，等这一轮完成")
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/text")
+def brain_text(sid: str, body: dict = Body(...)):
+    import brainstorm
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    t = brain_rec["offset"] + brain_rec["recorder"].elapsed if brain_rec.get("id") == sid else float(s.get("recorded") or 0)
+    ln = brainstorm.add_line(sid, body.get("text", ""), t, src="text")
+    if ln:
+        brain_last[sid] = time.time()
+        hub.emit({"type": "brain_line", "id": sid, "line": ln})
+    return _brain_public(sid)
+
+
+@app.put("/api/brain/{sid}/lines/{lid}")
+def brain_line_edit(sid: str, lid: str, body: dict = Body(...)):
+    import brainstorm
+    brainstorm.edit_line(sid, lid, body.get("text", ""))
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/nodes")
+def brain_node_add(sid: str, body: dict = Body(...)):
+    import brainstorm
+    brainstorm.add_node(sid, body.get("parent", ""), body.get("label", ""), body.get("note", ""))
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.put("/api/brain/{sid}/nodes/{nid}")
+def brain_node_edit(sid: str, nid: str, body: dict = Body(...)):
+    import brainstorm
+    brainstorm.edit_node(sid, nid, **{k: body[k] for k in ("label", "note", "pinned", "mode", "parent") if k in body})
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.delete("/api/brain/{sid}/nodes/{nid}")
+def brain_node_del(sid: str, nid: str):
+    import brainstorm
+    brainstorm.delete_node(sid, nid)
+    _brain_emit(sid)
+    return _brain_public(sid)
+
+
+@app.put("/api/brain/{sid}/questions/{qid}")
+def brain_q(sid: str, qid: str, body: dict = Body(...)):
+    import brainstorm
+    brainstorm.set_question(sid, qid, body.get("status", "dismissed"))
+    return _brain_public(sid)
+
+
+@app.post("/api/brain/{sid}/export")
+def brain_export(sid: str, body: dict = Body(...)):
+    import brainstorm
+    import export
+    s = brainstorm.load(sid)
+    if not s:
+        raise HTTPException(404, "没有这次脑暴")
+    kind = body.get("kind")
+    md = brainstorm.markdown(s)
+    if kind == "md_text":
+        return {"text": md}
+    name = safe_name(s["title"], "脑暴")
+    folder = brainstorm.DIR / sid
+    try:
+        if kind == "md":
+            out = folder / f"{name}.md"
+            out.write_text(md, encoding="utf-8")
+        elif kind in ("image", "copy_image"):
+            out = folder / f"{name}.png"
+            if "graph_png" in body:
+                import divergence
+                try:
+                    divergence.save_png(body["graph_png"], out)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            else:
+                html, w = body.get("html") or "", int(body.get("width") or 1200)
+                if not html:
+                    raise HTTPException(400, "没有画布内容")
+                w, h = min(max(w, 400), 6000), min(max(int(body.get("height") or 800), 300), 6000)
+                css = (ROOT / "web" / "app.css").read_text(encoding="utf-8")
+                export.shot(export.brain_page(html, css, w, h), out, w)
+            if kind == "copy_image":
+                export.copy_image_to_clipboard(out)
+                return {"ok": True, "path": str(out)}
+        else:
+            raise HTTPException(400, "不支持的导出格式")
+    except export.ExportError as e:
+        raise HTTPException(500, str(e)) from e
+    if body.get("reveal", True):
+        export.reveal(out)
+    return {"ok": True, "path": str(out)}
+
+
 # ---------------- 会后追问
 chat_busy = set()
 
@@ -1875,22 +2829,120 @@ def usage(days: int = 30):
     return {"days": days, "total": _agg(rows), **groups, "recent": recent}
 
 
-def _need_ai(mid):
+def _need_ai(mid, retry_run=""):
     d = mdir(mid)
     if load_result(d) is None:
         raise HTTPException(409, "这场会议还没整理完")
     if not active_provider():
         raise HTTPException(400, "还没有可用的 AI 模型，请先到设置里添加并填好 API Key")
-    if ai_jobs.get(mid, {}).get("status") == "running":
+    if not retry_run and ai_job_running(mid):
         raise HTTPException(409, "这场会议正在进行 AI 处理")
     return d
 
 
 @app.post("/api/meetings/{mid}/minutes")
-def make_minutes(mid: str):
-    _need_ai(mid)
-    run_ai(mid, do_proofread=False, do_minutes=True)
+def make_minutes(mid: str, feedback: Annotated[str, Body(embed=True)] = ""):
+    d = _need_ai(mid)
+    feedback = feedback.strip()
+    if feedback and not (d / "minutes.json").is_file():
+        raise HTTPException(409, "请先生成一份纪要")
+    if not run_ai(mid, feedback=feedback):
+        raise HTTPException(409, "未能启动纪要生成，请刷新后重试")
     return {"status": "running"}
+
+
+insights_active = set()
+
+
+@app.post("/api/meetings/{mid}/insights")
+def analyze_minutes(mid: str):
+    """Backfill observations without regenerating the user's minutes."""
+    import llm
+    import meeting_insights
+    import minutes
+    d = _need_ai(mid)
+    with ai_job_lock, minutes.revision_lock:
+        previous = minutes.load(d)
+        if not previous or kind_of(read_meta(d)) == "video":
+            raise HTTPException(409, "请先生成会议纪要")
+        if mid in insights_active:
+            raise HTTPException(409, "正在分析这场会议")
+        transcript = load_result(d)
+        source = minutes.source_id(transcript)
+        instructions = minutes.context(d)
+        insights_active.add(mid)
+    try:
+        try:
+            raw, _ = llm.call(active_provider(), instructions,
+                              [{"role": "user", "content": meeting_insights.PROMPT}],
+                              meeting_insights.SCHEMA, max_tokens=16000, purpose="会议观察", meeting=mid)
+        except llm.LLMError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        checked = meeting_insights.verified(raw, transcript) if isinstance(raw, dict) else {}
+        if len(checked) != 2 or any(raw[k] and not checked[k] for k in checked):
+            raise HTTPException(502, "分析格式或原话无法核实，未覆盖原有内容，请重试")
+        with ai_job_lock, minutes.revision_lock:
+            if (ai_job_running(mid) or minutes.load(d) != previous or
+                    not load_result(d) or minutes.source_id(load_result(d)) != source):
+                raise HTTPException(409, "会议已更新，请刷新并重试")
+            previous["data"].update(checked)
+            previous.update(analysis_source=source, revision_kind="更新会议观察",
+                            edited=dt.datetime.now().isoformat(timespec="seconds"))
+            minutes.save(d, previous)
+        return meeting(mid)
+    finally:
+        with ai_job_lock:
+            insights_active.discard(mid)
+
+
+source_slots = asyncio.Semaphore(2)
+
+
+@app.get("/api/meetings/{mid}/terms")
+def meeting_word_counts(mid: str):
+    from meeting_terms import word_counts
+    result = load_result(mdir(mid)) or {}
+    return word_counts(result.get("sentences", []))
+
+
+@app.post("/api/meetings/{mid}/diagram-source")
+async def diagram_source(mid: str, request: Request, body: dict = Body(...)):
+    import diagram_source as search
+    import llm
+    import minutes
+    import offline
+    d = mdir(mid)
+    diagram = ((minutes.load(d) or {}).get("data", {}).get("diagram") or {})
+    path = body.get("path")
+    if not isinstance(path, list) or len(path) > 2 or any(type(i) is not int or i < 0 for i in path):
+        raise HTTPException(400, "节点位置无效")
+    try:
+        labels = [diagram["root"]]
+        nearby = [b["label"] for b in diagram["branches"]]
+        if path:
+            branch = diagram["branches"][path[0]]
+            labels.append(branch["label"])
+            nearby = branch["items"]
+        if len(path) == 2:
+            labels.append(nearby[path[1]])
+    except (IndexError, KeyError, TypeError):
+        raise HTTPException(409, "结构图已更新，请刷新纪要")
+    if labels[-1] != body.get("label"):
+        raise HTTPException(409, "节点已更新，请刷新纪要")
+    provider = active_provider()
+    if not provider:
+        raise HTTPException(400, "语义定位需要可用的 AI 模型，请先到设置里添加")
+    result = load_result(d)
+    if not result:
+        raise HTTPException(409, "没有可供定位的文字稿")
+    try:
+        async with source_slots:
+            return await search.locate(provider, mid, {"path": labels, "related": nearby},
+                                       offline.paragraphs(result), request.is_disconnected)
+    except asyncio.CancelledError:
+        return Response(status_code=499)
+    except llm.LLMError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.post("/api/meetings/{mid}/translate")
@@ -1901,9 +2953,13 @@ def make_translate(mid: str):
 
 
 @app.post("/api/meetings/{mid}/proofread")
-def make_proofread(mid: str):
-    _need_ai(mid)
-    run_ai(mid, do_proofread=True, do_minutes=False)
+def make_proofread(mid: str, similar_words: bool = False, retry_run: str = ""):
+    import proofread
+    d = _need_ai(mid, retry_run)
+    if similar_words and not proofread.examples(load_result(d)["sentences"]):
+        raise HTTPException(409, "请先在文字稿中修改并保存一个用词")
+    if not run_ai(mid, do_proofread=True, do_minutes=False, similar_words=similar_words, retry_run=retry_run):
+        raise HTTPException(409, "任务状态已更新，请刷新后重试")
     return {"status": "running"}
 
 
@@ -1912,29 +2968,54 @@ def revert_proofread(mid: str):
     import offline
     import proofread
     d = mdir(mid)
-    proofread.revert(d)
-    offline.write_outputs(d)
+    with lock, proofread.result_lock:
+        if _busy(mid):
+            raise HTTPException(409, "这场会议正在处理，请稍后再撤销")
+        proofread.revert(d)
+        offline.write_outputs(d)
     return meeting(mid)
 
 
 # ================================================================ 声纹 & 热词
+import people
+
+
+app.include_router(people.router(lambda: db.names() if db else [], all_meeting_dirs, read_meta, load_result))
+
+
+@app.get("/api/people/network")
+def person_network(name: str):
+    from person_network import network
+    return network(name, db.names() if db else [], all_meeting_dirs(), read_meta, load_result)
+
+
 @app.get("/api/voiceprints")
 def voiceprints():
     if not db:
         return []
-    return [{"name": n, "count": db.index[n]["count"]} for n in db.names()]
+    with people.lock:
+        profiles = people.load()["profiles"]
+        return [{"name": n, "count": db.index[n]["count"], **profiles.get(n, {})} for n in db.names()]
 
 
 @app.post("/api/voiceprints/{name}/rename")
 def rename_voiceprint(name: str, body: dict = Body(...)):
     import offline
-    new = safe_name(body.get("name"), "")
-    if not db or name not in db.vecs:
-        raise HTTPException(404, "声纹库里没有这个人")
-    if not new:
-        raise HTTPException(400, "名字不能为空")
-    merged = new in db.vecs and new != name
-    db.rename(name, new)
+    new = str(body.get("name") or "").strip()
+    if not new or new != safe_name(new, ""):
+        raise HTTPException(400, "请输入有效的姓名，最多 60 个字")
+    with people.lock:
+        if not db or name not in db.vecs:
+            raise HTTPException(404, "声纹库里没有这个人")
+        if any(n != new and n.casefold() == new.casefold() for n in db.names()):
+            raise HTTPException(409, "姓名仅大小写不同，请使用可区分的名字")
+        merged = new in db.vecs and new != name
+        if merged and body.get("merge") is False:
+            raise HTTPException(409, "姓名已存在，请刷新后确认合并")
+        db.rename(name, new)
+        people.relabel(name, new)
+        import calendar_store
+        calendar_store.rename_attendee(name, new)
     changed = 0
     for d in all_meeting_dirs():                # 过去会议里认出来/起过名的这个人，也一起改
         res = load_result(d) if d.is_dir() else None
@@ -1958,8 +3039,11 @@ def rename_voiceprint(name: str, body: dict = Body(...)):
 
 @app.delete("/api/voiceprints/{name}")
 def del_voiceprint(name: str):
-    if db:
+    with people.lock:
+        if not db or name not in db.vecs:
+            raise HTTPException(404, "声纹库里没有这个人")
         db.remove(name)
+        people.relabel(name)
     return voiceprints()
 
 
@@ -1990,4 +3074,20 @@ async def no_cache(request, call_next):
     return resp
 
 
+import meeting_sets
+import reconstruction
+import skill_library
+import review_hub
+import briefing
+app.include_router(briefing.router(all_meeting_dirs, read_meta, load_result))
+app.include_router(review_hub.router(all_meeting_dirs, read_meta, load_result))
+app.include_router(skill_library.routes)
+app.include_router(reconstruction.router(mdir, active_provider))
+app.include_router(meeting_sets.router(mdir, read_meta, active_provider, _brain_emit))
+import roundtable_host
+import idea_studio
+import vault
+app.include_router(vault.routes)
+app.include_router(idea_studio.router(active_provider))
+app.include_router(roundtable_host.router(_brain_public, _brain_emit, resolve_table_host))
 app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")

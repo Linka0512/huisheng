@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import os  # noqa: E402
+import threading
 
 # 目录结构：
 #   会声/            启动.bat、安装.bat、说明文档
@@ -113,12 +114,18 @@ def load_settings():
     return d
 
 
+_settings_lock = threading.Lock()
+
+
 def save_settings(**kw):
     import json
-    d = load_settings()
-    d.update(kw)
-    SETTINGS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    return d
+    with _settings_lock:
+        d = load_settings()
+        d.update(kw)
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_FILE)
+        return d
 
 
 for d in (RECORDINGS_DIR, FAVORITES_DIR, VOICEPRINT_DIR, MODEL_CACHE, NOTES_DIR, COOKIE_DIR, LOG_DIR):

@@ -100,14 +100,16 @@ def resolve_proxy(p):
 
 
 # ------------------------------------------------------------------ 客户端
-def _timeout(quick):
-    return (20.0, 10.0) if quick else (900.0, 20.0)
+def _timeout(quick, proofreading=False):
+    if quick:
+        return 20.0, 10.0
+    return (180.0 if proofreading else 900.0), 20.0
 
 
-def _anthropic_client(p, quick=False):
-    t, c = _timeout(quick)
+def _anthropic_client(p, quick=False, proofreading=False):
+    t, c = _timeout(quick, proofreading)
     proxy = resolve_proxy(p)
-    kw = {"api_key": p["api_key"], "max_retries": 0 if quick else 3,
+    kw = {"api_key": p["api_key"], "max_retries": 0 if quick or proofreading else 3,
           "timeout": anthropic.Timeout(t, connect=c),
           # 显式写接口地址：不继承系统里的 ANTHROPIC_BASE_URL，免得被悄悄转发到别处
           "base_url": (p.get("base_url") or OFFICIAL_ANTHROPIC).rstrip("/")}
@@ -116,13 +118,13 @@ def _anthropic_client(p, quick=False):
     return anthropic.Anthropic(**kw)
 
 
-def _openai_client(p, quick=False):
-    t, c = _timeout(quick)
+def _openai_client(p, quick=False, proofreading=False):
+    t, c = _timeout(quick, proofreading)
     proxy = resolve_proxy(p)
     if not p.get("base_url"):
         raise LLMError("还没有填写接口地址")
     return openai.OpenAI(
-        api_key=p["api_key"], base_url=p["base_url"].rstrip("/"), max_retries=0 if quick else 3,
+        api_key=p["api_key"], base_url=p["base_url"].rstrip("/"), max_retries=0 if quick or proofreading else 3,
         timeout=openai.Timeout(t, connect=c),
         http_client=openai.DefaultHttpxClient(proxy=proxy or None, trust_env=False))
 
@@ -261,12 +263,18 @@ def call(p, system, messages, schema=None, max_tokens=16000, purpose="", meeting
         raise LLMError("还没有填写 API Key")
     if not p.get("model"):
         raise LLMError("还没有选择模型")
+    # 重构和圆桌由发起方显式传入所选指令；其他功能共用任务开始时的快照。
+    if purpose != "重构讲稿":
+        skill = p.get("skill_defaults", {}).get(purpose)
+        if skill:
+            system += ("\n\n本次任务采用的附加工作方法（保持以上任务、引文和返回格式要求）：\n"
+                       + skill["instructions"])
     t0 = time.time()
     try:
         if p["protocol"] == "anthropic":
-            out, u = _claude(p, system, messages, schema, max_tokens, cache)
+            out, u = _claude(p, system, messages, schema, max_tokens, cache, proofreading=purpose == "校对")
         else:
-            out, u = _openai(p, system, messages, schema, max_tokens)
+            out, u = _openai(p, system, messages, schema, max_tokens, proofreading=purpose == "校对")
     except LLMError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -283,8 +291,8 @@ def complete_json(p, system, user, schema, max_tokens=32000, purpose="", meeting
     return call(p, system, [{"role": "user", "content": user}], schema, max_tokens, purpose, meeting)
 
 
-def _claude(p, system, messages, schema, max_tokens, cache):
-    client = _anthropic_client(p)
+def _claude(p, system, messages, schema, max_tokens, cache, proofreading=False):
+    client = _anthropic_client(p, proofreading=proofreading)
     ttl = "1h" if cache and _is_official(p) else None     # 看完纪要再追问，常常隔了五分钟以上
     cc = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
     params = dict(model=p["model"], max_tokens=max_tokens,
@@ -367,8 +375,8 @@ def _create(client, kw, json_mode):
     return client.chat.completions.create(**kw)
 
 
-def _openai(p, system, messages, schema, max_tokens):
-    client = _openai_client(p)
+def _openai(p, system, messages, schema, max_tokens, proofreading=False):
+    client = _openai_client(p, proofreading=proofreading)
     # system 保持一字不差（才能命中前缀缓存）；JSON 要求放在最后一条用户消息里
     msgs = [{"role": "system", "content": system}] + [dict(m) for m in messages]
     if schema:

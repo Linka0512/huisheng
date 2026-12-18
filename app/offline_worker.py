@@ -26,7 +26,7 @@ def main():
         import offline
         result = offline.transcribe(audio, meeting_dir, models.VoiceprintDB(),
                                     progress=lambda m: say(stage=m.rstrip("…")), num_speakers=n,
-                                    language=language)
+                                    language=language, asr_model=sys.argv[5] if len(sys.argv) > 5 else None)
         say(done={"duration": result["duration"], "needs": len(
             [s for s, i in result["speakers"].items() if not i.get("matched")])})
     except Exception as e:  # noqa: BLE001

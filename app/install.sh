@@ -59,7 +59,8 @@ FF="$("$PY" -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())' 2>
 # 5. 下载来的文件带“隔离”标记，会被系统拦住；去掉本文件夹里的标记
 xattr -dr com.apple.quarantine "$BASE" 2>/dev/null || true
 
-say_ "安装完成。双击「启动.command」打开会声；第一次启动会自动下载识别模型（约 2–3 GB）。"
+osacompile -o "$BASE/会声.app" "$BASE/app/launch.applescript" || fail "无法创建会声.app，请重新运行安装程序。"
+say_ "安装完成。双击「会声.app」打开；第一次启动会自动下载识别模型（约 2–3 GB）。"
 say_ "第一次录音时 macOS 会问要不要允许使用麦克风，选「允许」。"
 [ -t 0 ] && read -r -p "按回车关闭" _
 exit 0

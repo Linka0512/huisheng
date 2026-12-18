@@ -1,5 +1,6 @@
 # torch / torchaudio 由安装脚本单独安装：Windows 按有没有 NVIDIA 显卡选 GPU 版 cu124 或 CPU 版；macOS 用官方版
 funasr==1.4.29
+transformers==5.25.0
 modelscope==1.40.3
 numpy==2.4.6
 scipy==1.17.1

@@ -35,6 +35,8 @@ def _local(name):
 
 
 def _get(key, **kw):
+    if key in _cache:
+        return _cache[key]
     with _lock:
         if key not in _cache:
             for k in ("model", "vad_model", "punc_model", "spk_model"):

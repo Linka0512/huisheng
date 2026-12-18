@@ -85,22 +85,24 @@ def delete(nid):
         return it
 
 
-def transcribe(audio, language="zh"):
-    """短音频转文字：VAD 切段后逐段识别。"""
+def transcribe_segments(audio, language="zh"):
+    """逐段返回开始时间（秒）和转写文字。"""
     import models
     from live_asr import recognize
     try:
         segs = models.vad().generate(input=audio, disable_pbar=True)[0]["value"]
     except Exception:  # noqa: BLE001
         segs = [[0, int(len(audio) / SR * 1000)]]
-    parts = []
     for beg, end in segs or [[0, int(len(audio) / SR * 1000)]]:
         for b in range(beg, end, 25000):
             e = min(end, b + 25000)
             t = recognize(audio[b * SR // 1000: e * SR // 1000], language)
             if t:
-                parts.append(t)
-    return "".join(parts)
+                yield b / 1000, t
+
+
+def transcribe(audio, language="zh"):
+    return "".join(text for _, text in transcribe_segments(audio, language))
 
 
 def process(nid, provider=None, language="zh", hotwords=""):

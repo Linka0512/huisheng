@@ -6,6 +6,8 @@
 """
 import difflib
 import json
+import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 import llm
@@ -38,6 +40,18 @@ SYSTEM = """你在校对一份会议的语音识别文字稿。识别把声音�
 - 没有错的句子不要返回。"""
 
 CHUNK_CHARS = 2000          # 每次发给模型的文字量，太大容易漏改
+result_lock = threading.RLock()
+
+
+def write_result(path, data):
+    tmp = path.with_suffix(".edit.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def examples(sents):
+    return [(s["edit_before"], s["text"]) for s in sents
+            if s.get("edited") and s.get("edit_before") and s["text"] and s["text"] != s["edit_before"]]
 
 
 def _similar(a, b):
@@ -50,7 +64,7 @@ def _ask(provider, ctx, chunk, meeting, usages):
     try:
         data, usage = llm.complete_json(provider, SYSTEM, user, SCHEMA, max_tokens=32000, purpose="校对", meeting=meeting)
     except llm.Truncated:
-        if len(chunk) < 4:
+        if len(chunk) == 1:
             raise
         h = len(chunk) // 2
         return _ask(provider, ctx, chunk[:h], meeting, usages) + _ask(provider, ctx, chunk[h:], meeting, usages)
@@ -58,7 +72,7 @@ def _ask(provider, ctx, chunk, meeting, usages):
     return data.get("fixes", []) or []
 
 
-def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
+def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None, similar_words=False, commit_guard=nullcontext):
     """校对 result.json 里的句子，原地改写并返回 (改了几句, 用量列表)。"""
     meeting_dir = Path(meeting_dir)
     f = meeting_dir / "result.json"
@@ -69,7 +83,9 @@ def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
     # 按字数切块；每块带上发言人，方便模型理解谁在说
     chunks, cur, size = [], [], 0
     for i, s in enumerate(sents):
-        line = f"[{i}] {result['speakers'].get(s['spk'], {}).get('label', '')}：{s.get('orig') or s['text']}"
+        if s.get("edited"):
+            continue
+        line = f"[{i}] {result['speakers'].get(s['spk'], {}).get('label', '')}：{s['text']}"
         if cur and size + len(line) > CHUNK_CHARS:
             chunks.append(cur)
             cur, size = [], 0
@@ -81,15 +97,20 @@ def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
     ctx = f"会议：{result.get('meeting', '')}。发言人：{'、'.join(names)}。"
     if hotwords:
         ctx += f"\n这些词在会上可能出现，同音的错字请按它们改：{hotwords}"
-    changed, usages, failed = 0, [], []
+    if similar_words:
+        pairs = examples(sents)
+        if not pairs:
+            raise llm.LLMError("请先在文字稿中修改并保存一个用词")
+        ctx += "\n本轮只检查与下列人工修改相关的人名、术语及同音近音写法。按上下文判断是否指同一个词，其他字词保持原样。\n"
+        ctx += json.dumps([{"改前": a, "改后": b} for a, b in pairs], ensure_ascii=False)
+    changes, usages = {}, []
     for n, chunk in enumerate(chunks, 1):
         progress(f"AI 校对 {n}/{len(chunks)}")
         ids = {i for i, _ in chunk}
         try:
             fixes = _ask(provider, ctx, chunk, Path(meeting_dir).name, usages)
-        except llm.LLMError as e:          # 这一段校不了就跳过，不影响其他段和后面的纪要
-            failed.append(str(e))
-            continue
+        except llm.LLMError as e:
+            raise llm.LLMError(f"第 {n}/{len(chunks)} 段校对失败：{e}") from e
         for fx in fixes:
             i, text = fx.get("id"), (fx.get("text") or "").strip()
             if i not in ids or not text:
@@ -99,20 +120,29 @@ def proofread(meeting_dir, provider, hotwords="", progress=lambda m: None):
                     if text.startswith(nm + sep):
                         text = text[len(nm) + 1:].strip()
             s = sents[i]
-            orig = s.get("orig") or s["text"]
-            if text == orig:
+            before = s["text"]
+            if text == before:
                 continue
             # 改动过大：更像是改写而不是纠错，丢弃
-            if _similar(orig, text) < 0.5 or abs(len(text) - len(orig)) > max(8, len(orig) * 0.6):
+            if ((_similar(before, text) < 0.5 and not (similar_words and (before, text) in pairs))
+                    or abs(len(text) - len(before)) > max(8, len(before) * 0.6)):
                 continue
-            s.setdefault("orig", orig)
-            s["text"] = text
+            changes[i] = text
+    with result_lock, commit_guard():
+        latest = json.loads(f.read_text(encoding="utf-8"))
+        changed = 0
+        for i, text in changes.items():
+            if i >= len(latest["sentences"]):
+                continue
+            sent = latest["sentences"][i]
+            if sent.get("edited") or any(sent[k] != sents[i][k] for k in ("start", "end", "text")):
+                continue
+            sent.setdefault("orig", sent["text"])
+            sent["text"] = text
             changed += 1
-    if failed and not usages:
-        raise llm.LLMError(failed[0])
-    result["proofread"] = {"changed": changed, "provider": usages[-1]["provider"] if usages else "",
-                           "model": usages[-1]["model"] if usages else ""}
-    f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        latest["proofread"] = {"changed": changed, "provider": provider.get("name", ""),
+                               "model": provider.get("model", ""), "similar_words": similar_words}
+        write_result(f, latest)
     return changed, usages
 
 
@@ -121,7 +151,7 @@ def revert(meeting_dir):
     f = Path(meeting_dir) / "result.json"
     result = json.loads(f.read_text(encoding="utf-8"))
     for s in result["sentences"]:
-        if "orig" in s:
+        if "orig" in s and not s.get("edited"):
             s["text"] = s.pop("orig")
     result.pop("proofread", None)
-    f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_result(f, result)

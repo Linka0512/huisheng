@@ -5,6 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>会声</title>
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="meeting-sets.css">
+<link rel="stylesheet" href="roundtable.css">
+<link rel="stylesheet" href="studio.css">
+<link rel="stylesheet" href="reader.css">
+<link rel="stylesheet" href="review-hub.css">
+<link rel="stylesheet" href="export-scope.css">
+<link rel="stylesheet" href="meeting-map.css">
+<link rel="stylesheet" href="calendar-tasks.css">
+<link rel="stylesheet" href="vault.css">
+<link rel="stylesheet" href="people.css">
+<link rel="stylesheet" href="briefing.css">
+<link rel="stylesheet" href="person-network.css">
+<link rel="stylesheet" href="insights.css">
+<link rel="stylesheet" href="vault-draw.css">
+<link rel="stylesheet" href="discussion.css">
+<link rel="stylesheet" href="discussion-maps.css">
 <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || "dark";</script>
 </head>
 <body>
@@ -16,17 +32,13 @@
     </div>
     <div class="status drag" id="tbStatus"><span class="pd idle"></span>正在加载识别模型</div>
     <div class="tb-right">
+      <button class="btn gh sm" id="globalFind" title="全局搜索" aria-label="全局搜索"></button>
       <div class="fill drag"></div>
       <button class="btn gh" id="openImport">导入<span class="kbd">Ctrl I</span></button>
       <button class="btn sec" id="recBtn" disabled><span class="dot"></span>开始录音<span class="kbd">Ctrl R</span></button>
       <button class="btn gh" id="theme" aria-label="切换浅色 / 深色">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="3.2"/><path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3 3l1.1 1.1M11.9 11.9 13 13M3 13l1.1-1.1M11.9 4.1 13 3"/></svg>
       </button>
-      <div class="wc" id="wc" hidden>
-        <button data-w="minimize" aria-label="最小化"><svg width="10" height="10"><path d="M0 5h10" stroke="currentColor"/></svg></button>
-        <button data-w="toggle_maximize" aria-label="最大化"><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></button>
-        <button data-w="close" class="x" aria-label="关闭"><svg width="10" height="10"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"/></svg></button>
-      </div>
     </div>
   </header>
 
@@ -43,7 +55,7 @@
       <button class="nav" data-page="notes">
         <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.2h5c0-.9.4-1.7 1.1-2.2A6 6 0 0 0 12 3z"/></svg>想法<span class="rec-dot" id="navNote" hidden></span></button>
       <button class="nav" data-page="voice">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg>声纹</button>
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg>人物</button>
       <div class="spacer"></div>
       <button class="nav" data-page="settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/></svg>设置</button>
@@ -68,7 +80,7 @@
             <label class="field"><span>参会人数（可不填）</span><input class="inp mono" id="fNum" type="number" min="1" max="20" placeholder="—"></label>
           </div>
           <div class="field"><span>说的是什么语言</span><div class="seg" id="fLang"></div>
-            <label class="tr-row" id="fTrRow" hidden><input type="checkbox" id="fTr" checked> 实时翻译成中文<span class="hint" id="fTrHint"></span></label></div>
+            <div id="fTrRow" hidden><label class="tr-row"><input type="checkbox" id="fTr" checked> 实时翻译成中文<span class="hint" id="fTrHint"></span></label><skill-picker purpose="实时翻译"></skill-picker></div></div>
           <div class="field" id="scrField" hidden>
             <span>录哪块屏幕</span>
             <div class="seg" id="fScreen"></div>
@@ -114,6 +126,7 @@
         <div class="flash-bar"><span class="ico">💡</span><input class="inp" id="flashInp" placeholder="会议闪念：临时想到的问题、想补充的，打字回车就记在这个时间点（Ctrl J）" maxlength="500"><button class="btn sec sm" id="flashGo">记下</button></div>
       </div>
       <aside class="aside">
+        <details id="liveAssist"><summary>会中辅助</summary><div id="liveHints"></div></details>
         <div><div class="h4">发言占比</div><div id="shares"><div class="hint" style="margin-top:8px">有人说完一句话后显示</div></div></div>
         <div>
           <div class="h4">声音来源</div>
@@ -129,8 +142,12 @@
     <section class="page meet" id="page-meet">
       <div class="mlist">
         <div class="mtop"><input class="inp search" id="search" placeholder="搜会议名、内容或发言人"><button class="btn gh sm" id="listHide" title="收起列表，给内容腾地方">‹</button></div>
+        <div class="set-filter" id="setTools"><select class="inp" id="setFilter" aria-label="筛选会议分组或关联"><option value="">全部会议</option></select><button class="btn sec sm" id="setOpen">分组与关联</button></div>
+        <button class="btn sec sm" id="reviewOpen">跨会议洞察与复盘</button>
         <div class="mscroll" id="mscroll"></div>
+        <div id="readDirectory" hidden></div><div id="listGrip"></div>
       </div>
+      <div class="reader-column">
       <div class="dwrap">
         <div class="vdock" id="vdock" hidden>
           <video id="vplayer" controls preload="metadata"></video>
@@ -143,6 +160,9 @@
         </div>
         <div class="vsplit" id="vsplit" hidden title="拖动调整宽度，双击恢复"></div>
         <div class="detail" id="detail"></div>
+        <aside id="readEvidence" hidden></aside>
+      </div>
+      <footer id="readPlayer" hidden></footer>
       </div>
     </section>
 
@@ -152,13 +172,17 @@
         <div class="cal-head">
           <div class="h1" id="calTitle"></div>
           <span class="grow"></span>
+          <button class="btn gh sm" id="ctUndo" hidden>撤销排期</button>
+          <button class="btn gh sm" id="ctHours" aria-pressed="false">显示全天</button>
           <button class="btn gh sm" id="calPrev" aria-label="上一周">‹</button>
           <button class="btn sec sm" id="calToday">本周</button>
           <button class="btn gh sm" id="calNext" aria-label="下一周">›</button>
           <button class="btn pri" id="calNew">＋ 安排会议</button>
         </div>
-        <div class="cal-days" id="calDays"></div>
-        <div class="cal-scroll" id="calScroll"><div class="cal-grid" id="calGrid"></div></div>
+        <div class="cal-scroll" id="calScroll">
+          <div class="cal-days" id="calDays"></div>
+          <div class="cal-grid" id="calGrid"></div>
+        </div>
       </div>
       <aside class="cal-side" id="calSide"></aside>
     </section>
@@ -167,8 +191,8 @@
     <section class="page plain" id="page-notes">
       <div class="plain-in">
         <div class="notes-head">
-          <div><div class="h1">想法</div>
-            <div class="sub" id="notesSub">冒出个想法就说两句，我来记、起标题、打标签</div></div>
+          <div><span class="seg mode-seg"></span>
+            <div class="sub" id="notesSub"></div></div>
           <button class="btn rd" id="noteBtn"><span class="dot" style="background:#fff"></span>说一句<span class="kbd" id="noteKbd">Ctrl Alt Space</span></button>
         </div>
         <div class="card note-live" id="noteLive" hidden>
@@ -177,44 +201,268 @@
           <span class="hint">说完再按一次快捷键，或点「说完了」</span>
           <button class="btn pri sm" id="noteStop">说完了</button>
         </div>
+        <form id="noteExplore">
+          <textarea class="inp" aria-label="新想法" rows="2" placeholder="记下刚才的想法…" required></textarea>
+          <button class="btn pri" type="submit">记下</button>
+          <button class="btn sec" type="button" id="noteToStudio" hidden>放上画布</button>
+        </form>
         <div class="notes-tools">
-          <input class="inp" id="noteSearch" placeholder="搜想法">
+          <input class="inp" id="noteSearch" placeholder="搜索随手记">
+          <details class="idea-skills"><summary>整理偏好</summary><skill-picker purpose="想法"></skill-picker></details>
           <div class="tagbar" id="noteTags"></div>
         </div>
         <div id="noteList"></div>
       </div>
     </section>
 
-    <!-- 声纹 -->
-    <section class="page plain" id="page-voice">
-      <div class="plain-in">
-        <div class="h1">声纹库</div>
-        <div class="sub">存过声纹的人，录音和精校时会直接显示名字</div>
-        <div id="vlist"></div>
+    <section class="page" id="page-vault">
+      <header class="br-top"><span class="seg mode-seg"></span>
+        <strong id="vaultName">Obsidian</strong>
+        <button class="btn gh sm" id="vaultRefresh">刷新</button>
+        <button class="btn gh sm" id="vaultSettings">连接设置</button>
+      </header>
+      <div class="vault-body">
+        <aside><input class="inp" type="search" id="vaultSearch" placeholder="搜索笔记名、文件夹"><div id="vaultFiles"></div></aside>
+        <section class="vault-view">
+          <header><b id="vaultFile"></b><a id="vaultLink" hidden>在 Obsidian 打开</a></header>
+          <div id="vaultPreview"></div>
+          <footer><span class="hint" id="vaultSelected"></span><button class="btn sec sm" id="vaultCollect" disabled>加入材料</button><button id="vaultBoard" class="btn sec sm" disabled>放上画布</button><button id="vaultAttach" class="btn pri sm" hidden>带回讨论</button><button id="vaultDiscuss" class="btn pri sm" disabled>发起讨论</button></footer>
+          <div id="vaultTray"></div>
+        </section>
+      </div>
+    </section>
+    <section class="page" id="page-studio">
+      <header class="br-top">
+        <span class="seg mode-seg"></span>
+        <select class="inp" id="wsBook" aria-label="切换画布"></select>
+        <div id="wsBooks"></div>
+        <span class="grow"></span>
+        <button class="btn gh sm" data-brmode="brain">脑暴记录</button>
+      </header>
+      <div class="ws-group">
+        <section class="ws-work">
+          <div class="ws-bar"><div id="wsViews"></div><details class="idea-skills"><summary>思考偏好</summary><skill-picker purpose="自由画布"></skill-picker></details><button class="btn pri sm" id="wsThink">多视角思考</button><button class="btn sec sm" id="wsDiscuss">发起讨论</button></div>
+          <div id="wsPaper">
+            <div id="wsWorld"></div><div id="wsBox" hidden></div>
+            <div id="wsTools"></div>
+            <div id="wsBlank"><h2>整理想法</h2><button class="btn sec" id="wsImport">从随手记选择</button><button class="btn gh" id="wsVault">从知识库选择</button></div>
+            <form id="wsForm"><textarea id="wsDraft" rows="2" placeholder="写下想法，或粘贴多行关键词…" aria-label="输入便签"></textarea>
+              <label><input type="checkbox" id="wsSplit"> 按逗号拆分</label><button class="btn pri sm">添加</button>
+            </form>
+          </div>
+        </section>
+        <aside id="wsAside"><div id="wsFindings"></div></aside>
+      </div>
+      <dialog class="idea-dialog" id="wsDialog"></dialog>
+    </section>
+
+    <!-- 脑暴 -->
+    <section class="page brain" id="page-brain">
+      <div class="br-top">
+        <span class="seg mode-seg"><button data-brmode="notes" aria-pressed="false">随手记</button><button data-brmode="brain" aria-pressed="true">脑暴</button><button data-brmode="roundtable" aria-pressed="false">AI 圆桌</button></span>
+        <input class="inp br-title" id="brTitle" maxlength="24" aria-label="脑暴名称">
+        <span class="grow"></span>
+        <button class="btn gh" id="brHistory">脑暴记录 ▾</button>
+        <button class="btn sec" id="brNew">＋ 新的脑暴</button>
+        <button class="btn sec" id="brExport">导出 ▾</button>
+      </div>
+      <div class="br-body">
+        <aside class="br-left">
+          <div class="br-type">
+            <label for="brType">我的想法</label>
+            <textarea class="inp" id="brType" rows="4" placeholder="写下想法、问题，或补充一个条件…"></textarea>
+            <div class="br-input-actions"><button class="btn gh sm" id="brSend">仅记录</button><button class="btn sec sm" id="brCheck">查逻辑</button><button class="btn pri" id="brExplore">发散想法</button></div>
+          </div>
+          <div class="br-ctl">
+            <button class="br-mic" id="brMic"><span class="dot"></span>开始说</button>
+            <div class="br-micinfo" id="brMicInfo" hidden><span class="pd rec"></span><span class="mono" id="brClock">00:00</span><span class="bar"><b id="brMeter" style="width:0"></b></span></div>
+            <div class="br-ctl2">
+              <button class="btn sec sm" id="brImport">导入音频</button>
+              <input type="file" id="brAudioFile" accept="audio/*,.m4a,.mp3,.wav,.flac,.ogg,.opus,.aac,.amr,.caf,.silk,.mp4,.mov" multiple hidden>
+              <button class="btn gh sm" id="brSources">引用会议</button>
+            </div>
+            <details class="br-settings"><summary>更多选项</summary>
+              <skill-picker purpose="发散脑暴"></skill-picker>
+              <div class="br-ctl2"><button class="btn sec sm" id="brOrg">整理为大纲</button>
+                <button class="tgl" id="brAuto" title="录音及导入后自动整理大纲">自动整理大纲</button></div>
+              <skill-picker purpose="脑暴"></skill-picker>
+              <div class="hint" id="brHint"></div>
+            </details>
+          </div>
+          <div class="br-feed" id="brFeed"></div>
+          <div id="brRelated" hidden></div>
+          <div class="br-qs">
+            <div class="h4">AI 发现的问题 <span class="cap" id="brQn"></span></div>
+            <div id="brQs"></div>
+          </div>
+        </aside>
+        <div class="br-canvas" id="brCanvas">
+          <div id="brDropHint" hidden></div>
+          <div class="br-view-switch">
+            <button class="btn gh" data-brview="ideas">发散</button>
+            <button class="btn gh" id="brKept">已保留</button>
+            <select class="inp" id="brMore" aria-label="其他视图">
+              <option value="">其他视图</option><option value="review">关联与逻辑检查</option>
+              <option value="graph">关系图谱</option><option value="outline">大纲</option><option value="canvas">画布</option>
+            </select>
+          </div>
+          <section id="brIdeas" aria-label="发散工作区" hidden>
+            <section id="diExplore" hidden>
+              <div id="diNotice" role="status"></div>
+              <div id="diRounds"></div>
+            </section>
+            <section id="diReview">
+              <header><div><h3>关联与逻辑检查</h3><p class="hint" id="diReviewInfo"></p></div><button class="btn sec" id="diAnalyze">分析原话</button></header>
+              <div id="diFindings" aria-live="polite"></div>
+              <skill-picker purpose="脑暴原话分析"></skill-picker>
+            </section>
+            <section id="diGraphPane" hidden>
+            <div class="di-bar"><button class="btn sec" data-di="add">＋ 我的点子</button><input class="inp" id="diDirection" aria-label="发散方向" placeholder="这轮想探索什么？"><button class="btn pri" data-di="generate">AI 发散</button></div>
+            <p class="hint" id="diStatus" aria-live="polite"></p>
+            <div class="di-map-shell"><div id="diBoard" aria-label="点子关系图谱"></div>
+              <div class="di-map-tools"><button class="btn gh sm" data-di="out" aria-label="缩小图谱">−</button><output id="diZoom">100%</output><button class="btn gh sm" data-di="in" aria-label="放大图谱">＋</button><button class="btn gh sm" data-di="fit">全图</button></div>
+            </div><div id="diInspector"></div></section>
+          </section>
+          <div id="brOutline" aria-label="脑暴大纲" hidden></div>
+          <dialog id="brIdeaDialog" class="idea-dialog" aria-labelledby="brIdeaHeading">
+            <form id="brIdeaForm">
+              <h2 id="brIdeaHeading">添加想法</h2>
+              <label class="field"><span>想法</span><input class="inp" id="brIdeaLabel" maxlength="120" required></label>
+              <label class="field"><span>补充说明</span><textarea class="inp" id="brIdeaNote" rows="3" maxlength="160"></textarea></label>
+              <div class="idea-actions"><button type="button" class="btn gh" id="brIdeaCancel">取消</button><button class="btn pri" type="submit">保存</button></div>
+            </form>
+          </dialog>
+          <div class="br-stage" id="brStage"><svg class="br-edges" id="brEdges"></svg><div id="brNodes"></div></div>
+          <div class="br-empty" id="brEmpty"></div>
+          <div class="br-nodebar" id="brNodeBar" hidden></div>
+          <div class="br-tools">
+            <button class="btn sec sm" id="brAddIdea">＋ 添加想法</button>
+            <span class="br-status" id="brStatus"></span>
+            <span class="br-legend"><i class="lg-pin"></i>已固定 <i class="lg-new"></i>这轮新加 <i class="lg-chain"></i>链路</span>
+            <button class="btn gh sm" id="brZout" aria-label="缩小">－</button><span class="mono" id="brZoom">100%</span><button class="btn gh sm" id="brZin" aria-label="放大">＋</button>
+            <button class="btn gh sm" id="brFit">适应窗口</button>
+          </div>
+        </div>
       </div>
     </section>
 
+    <section class="page" id="page-roundtable" aria-label="AI 圆桌">
+      <header class="rt-top">
+        <span class="seg mode-seg"><button data-brmode="notes" aria-pressed="false">随手记</button><button data-brmode="brain" aria-pressed="false">脑暴</button><button data-brmode="roundtable" aria-pressed="true">AI 圆桌</button></span>
+        <input class="inp" id="rtTitle" aria-label="圆桌名称" maxlength="64">
+        <select class="inp" id="rtHistory" aria-label="切换讨论" hidden></select>
+        <button class="btn gh sm" id="dcMenu">讨论列表</button>
+        <button class="btn sec sm" id="wsDock">并排画布</button>
+        <button class="btn sec sm" id="dcRecords">关键记录</button>
+        <button class="btn gh sm" id="wsClose" hidden>收起</button>
+      </header>
+      <div class="rt-body">
+        <aside id="dcLeft">
+          <button class="btn pri" id="rtNew">＋ 新讨论</button>
+          <h3>最近讨论</h3><div id="dcRooms"></div>
+        </aside>
+        <dialog class="rt-left idea-dialog" id="dcConfig">
+          <header class="rt-head"><h2>参与者与主持人</h2><button class="btn gh sm" id="rtConfigure" aria-expanded="false" aria-controls="rtConfig">席位设置</button><button class="btn gh sm" id="dcDone">关闭</button></header>
+          <div id="rtMap" aria-label="选择圆桌席位"></div>
+          <div id="rtBench"></div>
+          <section id="rtConfig" hidden aria-label="席位设置">
+            <div class="rt-config-picker"><select id="rtTarget" class="inp" aria-label="选择要设置的席位"></select><button class="btn gh sm" id="rtAdd">＋ 席位</button></div>
+            <div id="rtSeatEditor"></div>
+            <button class="btn sec sm" id="rtSave">保存并收起</button>
+          </section>
+        </dialog>
+        <section class="rt-right">
+          <div class="dc-head">
+            <div class="dc-row"><div id="dcSeats"></div><button class="btn gh sm" id="dcPeople">参与者设置</button><span class="grow"></span><span id="rtRound" class="hint"></span>
+              <select id="dcViews" class="inp" aria-label="讨论视图"><option value="讨论">讨论记录</option><option>思路图</option><option>推理链</option><option>思维地图</option></select>
+            </div>
+            <div id="wsContext"></div>
+          </div>
+          <div class="rt-panels">
+            <section class="rt-pane" aria-label="讨论记录">
+              <div id="rtScroll"><div id="rtFeed"></div></div>
+            </section>
+            <div id="dcMap" hidden></div>
+          </div>
+          <div id="rtMarkBar" hidden><button id="dcQuote">摘录</button><button id="dcDeep">深聊</button><button data-verdict="agree">同意</button><button data-verdict="disagree">不同意</button><button data-verdict="unsure">不确定</button></div>
+          <div class="dc-compose">
+            <div class="hint" role="status" id="rtStatus"></div>
+            <div class="rt-input"><textarea class="inp" id="rtInput" rows="2" placeholder="提出一个问题，或补充新的想法…" aria-label="我的发言"></textarea></div>
+            <div class="dc-row dc-tools">
+              <button class="btn gh sm" id="dcPreview" title="预览讨论者可见信息">当前分支</button>
+              <select id="rtMemory" hidden><option value="keep">当前分支</option><option value="fresh">仅本轮</option><option value="all">全部讨论</option></select>
+              <button class="btn gh sm" id="dcStash" hidden>存为随手记</button><button class="btn gh sm" id="dcMaterials">引用材料</button>
+              <select id="dcMode" class="inp" aria-label="讨论方式"><option>自由发散</option><option>找逻辑漏洞</option><option>设计实验</option></select>
+              <button class="btn sec sm" id="rtStart" hidden></button><button class="btn pri sm" id="rtSend">发送</button>
+            </div>
+          </div>
+        </section>
+            <section class="rt-pane rt-host-pane" aria-label="关键记录"><header class="rt-head rt-pane-heading"><h2>关键记录</h2><button class="btn gh sm" id="dcHide">收起</button></header>
+              <div id="rtHost"><div class="dc-jot"><textarea class="inp" id="dcMemo" rows="2" placeholder="记下一点想法…" aria-label="关键记录"></textarea><button id="dcSave" class="btn sec sm">记下</button></div>
+                <div class="dc-row"><button class="btn sec sm" id="rtSummarize">主持人整理</button></div>
+                <div class="seg rt-host-tabs" role="group" aria-label="主持人面板"><button data-host-tab="records" aria-pressed="true">记录</button><button data-host-tab="marks" aria-pressed="false">原话标记</button><button data-host-tab="notes" aria-pressed="false">主持人</button></div>
+                <div id="dcLog"></div>
+                <div id="rtSummary" class="mdv sel"></div><div id="rtClips" hidden></div></div>
+            </section>
+      </div>
+      <dialog class="idea-dialog" id="dcDialog"></dialog>
+      <button hidden id="rtSources"></button>
+    </section>
+
+    <!-- 声纹 -->
+    <section class="page" id="page-voice">
+      <div class="person-side">
+        <header><h1>人物</h1><button id="personGroups" class="btn gh sm">管理分组</button></header>
+        <input class="inp" type="search" id="personSearch" placeholder="搜索姓名、组织、职务" aria-label="搜索人物">
+        <select class="inp" id="personGroup" aria-label="按分组或组织筛选"></select>
+        <div id="vlist"></div>
+      </div>
+      <div id="personDetail"></div>
+      <dialog id="personDialog" class="idea-dialog"></dialog>
+    </section>
+
     <!-- 设置 -->
-    <section class="page plain" id="page-settings">
-      <div class="plain-in">
-        <div class="h1">设置</div>
-        <div class="sub">识别相关的偏好</div>
-        <div class="section">
-          <div class="h4">AI 模型</div>
-          <div class="hint">用来校对文字稿和生成纪要。会把文字稿发给你选中的服务商，录音本身不上传</div>
+    <section class="page" id="page-settings">
+      <aside class="settings-index">
+        <h1 class="h1">设置</h1>
+        <select class="inp" id="settingsCompact" aria-label="切换设置"></select>
+        <input type="search" class="inp" aria-label="搜索设置" id="settingsSearch" placeholder="搜索设置" autocomplete="off">
+        <nav id="settingsMenu" aria-label="设置分类"></nav>
+        <p id="settingsEmpty" class="hint" role="status" hidden>未找到匹配的设置</p>
+      </aside>
+      <div class="settings-pane" id="settingsPane">
+        <div class="section" data-setting="providers">
+          <h2 class="h4">AI 模型与服务</h2>
+          <div class="hint">校对与纪要使用默认模型。服务商会收到相应文字，不上传录音。AI 讨论可以按席位单独选模型。</div>
+          <div class="settings-links"><button class="btn gh sm" data-panel="processing">会后自动整理</button><button class="btn gh sm" data-panel="usage">查看用量</button></div>
           <div class="card prov-list" id="provList"></div>
           <div style="margin-top:10px;position:relative"><button class="btn sec" id="provAdd">＋ 添加模型服务</button></div>
           <div class="card prov-edit" id="provEdit" hidden></div>
         </div>
-        <div class="section">
-          <div class="h4">用量</div>
-          <div class="hint">每次调用模型都会记下 token 数；填了价格的服务会算出花费。缓存命中的部分只收很少的钱</div>
+        <div class="section" data-setting="skills">
+          <h2>Skill 管理</h2>
+          <div class="seg" id="skillMode"><button aria-pressed="true">指令库</button><button aria-pressed="false">各功能默认 Skill</button></div>
+          <div id="skillLibrary">
+          <div class="skill-actions"><button class="btn sec" id="skillNew">新建 Skill</button><button class="btn gh" id="skillImport">导入 Markdown / TXT</button><input type="file" id="skillFile" accept=".md,.markdown,.txt" hidden></div>
+          <form id="skillForm" hidden>
+            <label class="field"><span>名称</span><input class="inp" id="skillName" required></label>
+            <label class="field"><span>工作指令</span><textarea class="inp" rows="7" id="skillText" required></textarea></label>
+            <div class="skill-actions"><button class="btn pri" type="submit">保存 Skill</button><button class="btn gh" id="skillCancel" type="button">取消</button></div>
+          </form>
+          <div id="skillList"></div>
+          </div>
+          <div id="skillDefaults" hidden></div>
+        </div>
+        <div class="section" data-setting="usage">
+          <h2 class="h4">用量与费用</h2>
+          <div class="hint">按模型调用记录用量。费用根据服务商的模型单价估算。</div>
           <div class="seg" id="usageSeg"><button data-d="1">今天</button><button data-d="7">7 天</button><button data-d="30">30 天</button><button data-d="0">全部</button></div>
           <div class="card usage-card" id="usageBox"></div>
         </div>
-        <div class="section">
-          <div class="h4">会议整理完后</div>
-          <div class="hint">用上面选中的模型自动处理；关掉的项可以在会议页里手动点</div>
+        <div class="section" data-setting="processing">
+          <h2 class="h4">会后自动整理</h2>
+          <div class="hint">转写完成后自动执行，关闭后仍可在会议页手动处理。</div>
+          <div class="settings-links"><span id="processingModel" role="status"></span><button class="btn sec sm" data-panel="providers">设置模型</button><button class="btn gh sm" data-panel="skills">默认 Skill</button></div>
           <div class="ai-toggles">
             <div class="tg"><span>AI 校对文字稿<em>改正同音字、术语、人名，保留原文可对照</em></span>
               <div class="seg" data-flag="ai_proofread"><button data-v="1">开</button><button data-v="0">关</button></div></div>
@@ -224,8 +472,8 @@
               <div class="seg" data-flag="ai_translate"><button data-v="1">开</button><button data-v="0">关</button></div></div>
           </div>
         </div>
-        <div class="section">
-          <div class="h4">识别语言</div>
+        <div class="section" data-setting="language">
+          <h2 class="h4">识别语言</h2>
           <div class="hint">固定语种比自动判断更准，噪音不会被误认成英文。对新录的会议生效</div>
           <div class="seg" id="langSeg">
             <button data-lang="zh">中文</button>
@@ -234,29 +482,36 @@
             <button data-lang="yue">粤语</button>
           </div>
         </div>
-        <div class="section">
-          <div class="h4">热词</div>
+        <div class="section" data-setting="hotwords">
+          <h2 class="h4">识别热词</h2>
           <div class="hint">一行一个：公司名、产品名、专业术语、人名。整理文字稿时会优先识别成这些词。只写真正会出现的词，太多太短的词反而会带偏</div>
           <textarea class="inp" id="hotwords" rows="8" placeholder="王磊&#10;陈思雨&#10;会员续费页"></textarea>
-          <div style="margin-top:10px"><button class="btn pri" id="saveHot">保存热词</button></div>
+          <div class="settings-links"><button class="btn pri" id="saveHot" disabled>保存热词</button><span id="hotStatus" class="hint" role="status"></span></div>
         </div>
-        <div class="section">
-          <div class="h4">存储空间</div>
+        <div class="section" data-setting="storage">
+          <h2 class="h4">存储空间</h2>
           <div class="hint">收藏的会议单独存放，清理时不会动</div>
           <div class="card usage-card" id="storeBox"></div>
         </div>
-        <div class="section">
-          <div class="h4">视频网站账号</div>
+        <div class="section" data-setting="accounts">
+          <h2 class="h4">视频网站账号</h2>
           <div class="hint">登录后能下载需要登录才能看的视频、更高清晰度。账号信息只存在本机，只发给对应的网站</div>
           <div class="card acc-list" id="accList"></div>
         </div>
-        <div class="section">
-          <div class="h4">记想法的快捷键</div>
+        <div class="section" data-setting="hotkey">
+          <h2 class="h4">随手记快捷键</h2>
           <div class="hint" id="hkHint">在任何窗口按一下开始说，再按一下结束</div>
           <div class="seg" id="hkSeg"></div>
         </div>
-        <div class="section">
-          <div class="h4">手机传录音</div>
+        <div class="section" data-setting="vault">
+          <h2>Obsidian 知识库</h2>
+          <label class="field"><span>知识库根目录</span><input class="inp" id="vaultPath" placeholder="包含 .obsidian 的本地文件夹"></label>
+          <button id="vaultPick" class="btn sec sm" hidden>选择文件夹</button>
+          <label class="field"><span>会议归档目录</span><input class="inp" id="vaultFolder" value="会声/会议"></label>
+          <div class="settings-links"><button class="btn pri" id="vaultSave">连接并打开</button><button class="btn gh" id="vaultDisconnect" hidden>断开连接</button></div>
+        </div>
+        <div class="section" data-setting="mobile">
+          <h2 class="h4">手机传录音</h2>
           <div class="hint">打开后用手机扫码，就能把手机里的录音传到电脑。手机和电脑要连同一个 Wi-Fi</div>
           <div class="seg" id="mobSeg"><button data-v="1">打开</button><button data-v="0">关闭</button></div>
           <div class="card mob-card" id="mobCard" hidden>
@@ -267,8 +522,8 @@
               <button class="btn gh sm" id="mobReset" style="margin-top:8px">换一个链接</button></div>
           </div>
         </div>
-        <div class="section">
-          <div class="h4">接入 Agent</div>
+        <div class="section" data-setting="agent">
+          <h2 class="h4">接入 Agent</h2>
           <div class="hint">让 Claude、Trae、WorkBuddy 等 Agent 直接读会议、纪要、重点和想法，再做二次加工。不需要会声开着</div>
           <div class="card agent-card">
             <div class="agent-row"><b>Claude Code</b><span class="hint">在终端里运行一次：</span>
@@ -280,11 +535,18 @@
               不支持 MCP 的工具，也可以直接读会议文件夹：<span class="mono sel" id="agDir"></span></span></div>
           </div>
         </div>
-        <div class="section">
-          <div class="h4">识别设备</div>
+        <div class="section" data-setting="speech">
+          <h2 class="h4">本地语音模型</h2>
           <div class="hint" id="devInfo">—</div>
+          <div class="settings-links"><button class="btn sec sm" data-panel="language">识别语言</button><button class="btn sec sm" data-panel="hotwords">识别热词</button></div>
+          <div class="asr-choices">
+            <div class="asr-choice"><div><h3>实时字幕</h3><strong>SenseVoiceSmall</strong><p>说话时生成字幕。中文和中英混合模式还会用 Paraformer-large 复核整句。</p></div></div>
+            <h3>会后转写</h3>
+            <div class="asr-choice"><div><strong>按语种选择</strong><p>中文和中英混合使用 Paraformer-large，其他支持的语种使用 SenseVoiceSmall。</p></div><button class="btn sec sm" id="asrDefault" disabled>启用默认模型</button></div>
+            <div class="asr-choice"><div><strong>Whisper large-v3</strong><p>多语言大模型，下载约 3.1 GB。模型在本机运行，使用 CPU 时转写较慢。</p></div><button class="btn sec sm" id="asrWhisper" disabled>下载模型</button></div>
+            <p class="hint" id="asrStatus" role="status"></p>
+          </div>
         </div>
-        <div class="src-note">会议文件保存在 recordings 文件夹，每场会议一个子文件夹</div>
       </div>
     </section>
   </div>
@@ -339,8 +601,45 @@
 
 <div class="toast" id="toast"><i>✓</i><span id="toastText"></span></div>
 <audio id="player" preload="none"></audio>
+<dialog id="transcriptEditor" class="idea-dialog" aria-labelledby="transcriptEditTitle">
+  <form>
+    <h2 id="transcriptEditTitle">编辑文字稿</h2>
+    <div id="transcriptEditRows"></div>
+    <p class="hint" id="transcriptEditError" role="status"></p>
+    <div class="idea-actions"><button type="button" class="btn gh">取消</button><button type="submit" class="btn pri">保存修改</button></div>
+  </form>
+</dialog>
 <datalist id="vpNames"></datalist>
 <script src="vendor/marked.min.js"></script>
 <script src="app.js"></script>
+<script src="skill-library.js"></script>
+<script src="asr-settings.js"></script>
+<script src="settings-nav.js"></script>
+<script src="transcript-editor.js"></script>
+<script src="reconstruction.js"></script>
+<script src="revisions.js"></script>
+<script src="brain.js"></script>
+<script src="divergence.js"></script>
+<script src="idea-review.js"></script>
+<script src="idea-map.js"></script>
+<script src="brain-outline.js"></script>
+<script src="brain-import.js"></script>
+<script src="roundtable-markdown.js"></script>
+<script src="roundtable-feed.js"></script>
+<script src="roundtable.js"></script>
+<script src="meeting-sets.js"></script>
+<script src="studio.js"></script>
+<script src="reader.js"></script>
+<script src="review-hub.js"></script>
+<script src="meeting-map.js"></script>
+<script src="calendar-tasks.js"></script>
+<script src="discussion-maps.js"></script>
+<script src="discussion.js"></script>
+<script src="vault-draw.js"></script>
+<script src="vault.js"></script>
+<script src="people.js"></script>
+<script src="briefing.js"></script>
+<script src="person-network.js"></script>
+<script src="insights.js"></script>
 </body>
 </html>

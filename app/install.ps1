@@ -102,6 +102,15 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     }
 }
 
-Say "安装完成。双击桌面上的「会声」（或「启动.bat」）打开；第一次启动会自动下载识别模型（约 2–3 GB）。"
+if (-not $Installer) {
+    $shortcutShell = New-Object -ComObject WScript.Shell
+    $shortcut = $shortcutShell.CreateShortcut((Join-Path (Get-Location).Path "会声.lnk"))
+    $shortcut.TargetPath = (Resolve-Path ".venv/Scripts/pythonw.exe").Path
+    $shortcut.WorkingDirectory = (Get-Location).Path
+    $shortcut.Arguments = "app/main.py"
+    $shortcut.IconLocation = (Resolve-Path "app/web/icon.ico").Path
+    $shortcut.Save()
+}
+Say "安装完成。双击「会声」快捷方式打开；第一次启动会自动下载识别模型（约 2–3 GB）。"
 if (-not $Installer) { Read-Host "按回车关闭" }
 exit 0

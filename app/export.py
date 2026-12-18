@@ -12,13 +12,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from summary_format import as_html
+from reading import finding_items
 
 ROOT = Path(__file__).resolve().parent
 FONTS = (ROOT / "web" / "fonts").as_uri()
 BROWSERS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -49,13 +51,17 @@ def video_link(meta, sec):
     return url + ("&" if "?" in url else "?") + f"t={sec}"
 
 
-def _load(d):
+def _load(d, scope=None):
     d = Path(d)
     mins = json.loads((d / "minutes.json").read_text(encoding="utf-8"))
     meta = json.loads((d / "meeting.json").read_text(encoding="utf-8")) if (d / "meeting.json").exists() else {}
     result = json.loads((d / "result.json").read_text(encoding="utf-8")) if (d / "result.json").exists() else {}
     people = list(dict.fromkeys(result.get("speakers", {}).get(s["spk"], {}).get("label", s["spk"])
                                 for s in result.get("sentences", [])))
+    if scope is not None:
+        _filter(d, mins, meta, result, scope)
+        if "people" not in scope["sections"]:
+            people = []
     return mins, meta, result, people
 
 
@@ -80,23 +86,125 @@ SECTIONS = [  # (标题, 字段, 怎么写一行)
 ]
 
 
+def _excerpts(items):
+    data = {}
+    for item in items:
+        key, text = item["kind"], item["text"]
+        if key in ("headline", "summary"):
+            data[key] = (data[key] + "\n\n" if key in data else "") + text
+            continue
+        if key == "findings":
+            data.setdefault(key, []).append(item.get("finding") or dict(insight=text))
+            continue
+        row = dict(start_sec=item.get("start_sec"), text=text)
+        if key == "topics":
+            row.update(title=text, summary="")
+        elif key == "todos":
+            row.update(task=text, owner=item.get("owner"), due=item.get("due"), done=item.get("done"))
+        data.setdefault(key, []).append(row)
+    return data
+
+
+def _filter(d, mins, meta, result, scope):
+    """Filter before either renderer sees the content. Never merge excerpts with the original text."""
+    import minutes
+    import meeting_archive
+
+    if not isinstance(scope, dict) or not isinstance(scope.get("sections"), list) or not all(
+            isinstance(x, str) for x in scope["sections"]):
+        raise ValueError("导出范围无效")
+    sections = set(scope["sections"])
+    source = scope.get("source", "minutes")
+    data = mins["data"]
+    revision = minutes.revision_id(mins)
+    if source == "archive":
+        snapshot = meeting_archive.load(d)
+        if not snapshot or scope.get("archived_at") != snapshot["archived_at"]:
+            raise ValueError("归档已变化，请重新选择导出范围")
+        data = _excerpts(snapshot["selected"])
+    elif source in ("minutes", "selection"):
+        if scope.get("revision", revision) != revision:
+            raise ValueError("纪要已变化，请重新选择导出范围")
+        if source == "selection":
+            keys = scope.get("selected")
+            if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                raise ValueError("标注无效")
+            keys = set(keys)
+            items = [i for i in meeting_archive.choices(d, mins) if i["key"] in keys]
+            if len(keys) != len(items):
+                raise ValueError("标注已变化，请重新选择")
+            data = _excerpts(items)
+    else:
+        raise ValueError("导出范围无效")
+    if source == "minutes" and "terms" in sections:
+        from meeting_terms import word_counts
+        data["terms"] = word_counts(result.get("sentences", []))
+        if not data["terms"]:
+            raise ValueError("没有可导出的词频，请取消勾选词频")
+    content = {"headline", "summary", "findings", "diagram", "chapters", "topics", "terms", *(s[1] for s in SECTIONS)}
+    mins["data"] = {k: data[k] for k in sections & content if data.get(k)}
+    if not mins["data"]:
+        raise ValueError("请至少选择一项正文内容")
+    if "people" not in sections:
+        for t in mins["data"].get("todos", []):
+            t.pop("owner", None)
+    if "info" not in sections:
+        for key in ("created", "category", "tags", "video_url"):
+            meta.pop(key, None)
+        result.pop("duration", None)
+    if "title" not in sections:
+        meta.pop("title", None)
+        result.pop("meeting", None)
+
+
+def _include(scope, field):
+    return scope is None or field in scope["sections"]
+
+
+def _finding_rows(data, scope, timestamp):
+    for finding in finding_items(data):
+        details = [finding.get("insight")]
+        for field, label in (("impact", "影响"), ("verify", "验证")):
+            if finding.get(field):
+                details.append(f"{label}：{finding[field]}")
+        for ref in finding["evidence"]:
+            name = ref.get("name") if _include(scope, "people") else ""
+            time = timestamp(ref["start"]) if _include(scope, "times") and "start" in ref else ""
+            details.append(" ".join(filter(None, ["依据：", name, time, f"“{ref['text']}”"])))
+        yield finding.get("title", ""), list(filter(None, details))
+
+
 # ------------------------------------------------------------------ Markdown
-def markdown(d):
-    mins, meta, result, people = _load(d)
+def markdown(d, scope=None):
+    mins, meta, result, people = _load(d, scope)
     x = mins["data"]
 
     def t(sec):
+        if not _include(scope, "times"):
+            return ""
         link = video_link(meta, sec)
         return f"[{clock(sec)}]({link})" if link else f"`{clock(sec)}`"
 
-    md = [f"# {meta.get('title') or result.get('meeting', '会议纪要')}", "", f"> {_info_line(meta, result, people)}"]
+    md = [f"# {meta.get('title') or result.get('meeting', '会议纪要')}", ""] if _include(scope, "title") else []
+    info = _info_line(meta, result, people)
+    if info:
+        md.append(f"> {info}")
     if meta.get("tags"):
         md += [">", "> " + " ".join(f"#{tag}" for tag in meta["tags"])]
     if meta.get("video_url"):
         md += [">", f"> 视频：{meta['video_url']}"]
     if x.get("headline"):
         md += ["", f"**{x['headline']}**"]
-    md += ["", "## 摘要", "", x.get("summary", ""), ""]
+    if x.get("summary"):
+        md += ["", "## 摘要", "", x["summary"]]
+    if md:
+        md.append("")
+    if x.get("findings"):
+        md += ["## 有价值的发现", ""]
+        for title, details in _finding_rows(x, scope, t):
+            if title:
+                md += ["### " + title, ""]
+            md += ["- " + text for text in details] + [""]
     dg = x.get("diagram")
     if dg:
         md += ["## 结构图", "", f"- **{dg['root']}**"]
@@ -109,11 +217,17 @@ def markdown(d):
         md += ["## 分段", ""] + [f"- {t(c.get('start_sec'))} {c['label']}" for c in x["chapters"]] + [""]
     for title, key, fmt in SECTIONS:
         if x.get(key):
-            box = "[ ] " if key == "todos" else ""
-            md += [f"## {title}", ""] + [f"- {box}{'⭐ ' if i.get('important') else ''}{fmt(i)} {t(i.get('start_sec'))}" for i in x[key]] + [""]
+            md += [f"## {title}", ""]
+            for i in x[key]:
+                box = ("[x] " if i.get("done") else "[ ] ") if key == "todos" else ""
+                md.append(f"- {box}{'⭐ ' if i.get('important') else ''}{fmt(i)} {t(i.get('start_sec'))}".rstrip())
+            md.append("")
     if x.get("topics"):
-        md += ["## 议题", ""] + [f"- {t(i.get('start_sec'))} **{i['title']}**：{i['summary']}" for i in x["topics"]] + [""]
-    md += ["---", "", f"由 会声 整理 · {mins.get('model', '')}"]
+        md += ["## 议题", ""] + [f"- {t(i.get('start_sec'))} **{i['title']}**" + ("：" + i["summary"] if i["summary"] else "") for i in x["topics"]] + [""]
+    if x.get("terms"):
+        md += ["## 词频", "", "、".join(f"{i['word']}（{i['count']}）" for i in x["terms"]), ""]
+    if _include(scope, "credit"):
+        md += ["---", "", f"由 会声 整理 · {mins.get('model', '')}"]
     return "\n".join(md)
 
 
@@ -132,6 +246,9 @@ h1{font-size:27px;font-weight:500;line-height:1.35;letter-spacing:-.01em}
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
 .tags span{font-size:12px;color:rgba(237,234,227,.72);background:#1D1D1A;border-radius:6px;padding:2px 9px}
 .sum{font-size:16px;line-height:1.9;margin-top:30px;padding:20px 22px;background:#161614;border-radius:14px;border:1px solid rgba(237,234,227,.075)}
+.sum h3{font-size:16px;margin:12px 0 4px}.sum p+p{margin-top:8px}
+.sum table{border-collapse:collapse;width:100%;margin:10px 0;table-layout:fixed;overflow-wrap:anywhere}
+.sum td,.sum th{border:1px solid #494941;padding:4px 8px;text-align:left}
 h2{font-size:13px;font-weight:500;color:rgba(237,234,227,.5);margin:34px 0 10px;display:flex;align-items:center;gap:8px}
 h2 b{font:12px JBM,monospace;color:rgba(237,234,227,.3);font-weight:400}
 .row{display:grid;grid-template-columns:62px 1fr;gap:12px;padding:8px 0;border-top:1px solid rgba(237,234,227,.06)}
@@ -164,11 +281,6 @@ mark{background:rgba(242,193,78,.18);color:#F2C14E;border-radius:4px;padding:0 3
 """
 
 
-def bold(escaped):
-    """**重点** → 加粗高亮（输入已经转义过）。"""
-    return re.sub(r"\*\*(.+?)\*\*", r"<mark></mark>", escaped)
-
-
 def diagram_html(dg):
     """导图 + 逻辑图：中心主题在左，分支在右；并列的分支列成一组，链路分支用箭头串起来。"""
     e = html.escape
@@ -182,23 +294,39 @@ def diagram_html(dg):
     return f"<div class=dg><div class=root>{e(dg.get('root', ''))}</div><div class=brs>{''.join(rows)}</div></div>"
 
 
-def page_html(d):
-    mins, meta, result, people = _load(d)
+def page_html(d, scope=None):
+    mins, meta, result, people = _load(d, scope)
     x = mins["data"]
     e = html.escape
     title = meta.get("title") or result.get("meeting", "会议纪要")
-    h = [f"<div class=page><div class=brand><i></i>会声 · {'视频笔记' if x.get('key_points') else '会议纪要'}</div><h1>{e(title)}</h1>",
-         f"<div class=info>{e(_info_line(meta, result, people))}</div>"]
+    h = ["<div class=page>"]
+    if _include(scope, "credit"):
+        h.append(f"<div class=brand><i></i>会声 · {'视频笔记' if meta.get('kind') == 'video' else '会议纪要'}</div>")
+    if _include(scope, "title"):
+        h.append(f"<h1>{e(title)}</h1>")
+    if _info_line(meta, result, people):
+        h.append(f"<div class=info>{e(_info_line(meta, result, people))}</div>")
+    def stamp(sec):
+        return f"<span class=tm>{clock(sec)}</span>" if _include(scope, "times") else ""
+    if not _include(scope, "times"):
+        h.append("<style>.row{display:block}</style>")
     if meta.get("tags"):
         h.append("<div class=tags>" + "".join(f"<span>{e(t)}</span>" for t in meta["tags"]) + "</div>")
     if x.get("headline"):
         h.append(f"<div class=head1>{e(x['headline'])}</div>")
-    h.append(f"<div class=sum>{bold(e(x.get('summary', '')))}</div>")
+    if x.get("summary"):
+        h.append(f"<div class=sum>{as_html(x['summary'])}</div>")
+    if x.get("findings"):
+        h.append("<h2>有价值的发现</h2>")
+        for finding, details in _finding_rows(x, scope, clock):
+            if finding:
+                h.append(f"<h3>{e(finding)}</h3>")
+            h.append("<div class=sum>" + "".join(f"<p>{e(line)}</p>" for line in details) + "</div>")
     if x.get("diagram"):
         h.append("<h2>结构图</h2>" + diagram_html(x["diagram"]))
     if x.get("chapters"):
         h.append(f"<h2>分段<b>{len(x['chapters'])}</b></h2><div class=chap>" + "".join(
-            f"<div><span class=tm>{clock(c.get('start_sec'))}</span>{e(c['label'])}</div>" for c in x["chapters"]) + "</div>")
+            f"<div>{stamp(c.get('start_sec'))}{e(c['label'])}</div>" for c in x["chapters"]) + "</div>")
     for title_, key, _ in SECTIONS:
         items = x.get(key) or []
         if not items:
@@ -208,54 +336,66 @@ def page_html(d):
             if key == "todos":
                 tags = (f"<span class='who o'>{e(i['owner'])}</span>" if i.get("owner") else "") + \
                        (f"<span class='who d'>{e(i['due'])}</span>" if i.get("due") else "")
-                h.append(f"<div class='row todo{' imp' if i.get('important') else ''}'><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['task'])}{tags}</p></div>")
+                h.append(f"<div class='row todo{' imp' if i.get('important') else ''}'>{stamp(i.get('start_sec'))}<p>{e(i['task'])}{tags}</p></div>")
             else:
-                h.append(f"<div class='row{' imp' if i.get('important') else ''}'><span class=tm>{clock(i.get('start_sec'))}</span><p>{e(i['text'])}</p></div>")
+                h.append(f"<div class='row{' imp' if i.get('important') else ''}'>{stamp(i.get('start_sec'))}<p>{e(i['text'])}</p></div>")
     if x.get("topics"):
         h.append(f"<h2>议题<b>{len(x['topics'])}</b></h2>")
-        h += [f"<div class='row topic'><span class=tm>{clock(i.get('start_sec'))}</span><p><b>{e(i['title'])}</b>{e(i['summary'])}</p></div>"
+        h += [f"<div class='row topic'>{stamp(i.get('start_sec'))}<p><b>{e(i['title'])}</b>{e(i['summary'])}</p></div>"
               for i in x["topics"]]
-    h.append(f"<div class=foot><span>由 {e(mins.get('model', ''))} 整理</span><span>{e(mins.get('created', '')[:10])}</span></div></div>")
+    if x.get("terms"):
+        h.append("<h2>词频</h2><div class=tags>" + "".join(f"<span>{e(i['word'])} · {i['count']}</span>" for i in x["terms"]) + "</div>")
+    if _include(scope, "credit"):
+        date = mins.get("created", "")[:10] if _include(scope, "info") else ""
+        h.append(f"<div class=foot><span>由 {e(mins.get('model', ''))} 整理</span><span>{e(date)}</span></div>")
+    h.append("</div>")
     return (f"<!doctype html><html><head><meta charset=utf-8><style>{CSS.replace('FONTS', FONTS)}</style></head>"
             f"<body>{''.join(h)}<script>document.fonts.ready.then(()=>document.body.setAttribute('data-h',"
             f"document.querySelector('.page').offsetHeight))</script></body></html>")
 
 
-def _browser():
-    for b in BROWSERS:
-        if os.path.exists(b):
-            return b
-    raise ExportError("没有找到 Edge 或 Chrome 浏览器，导不了图片；可以先导出 Markdown")
-
-
-def image(d, out_png):
-    """把纪要渲染成长图。返回图片路径。"""
+def shot(page_html_text, out_png, width=760):
+    """用无界面浏览器把一页 HTML 截成长图。页面要在 body 上写 data-h（内容高度）。"""
     from PIL import Image
-    exe = _browser()
+    browsers = [b for b in BROWSERS if os.path.exists(b)]
+    if not browsers:
+        raise ExportError("没有找到 Edge 或 Chrome 浏览器，导不了图片；可以先导出 Markdown")
     tmp = Path(tempfile.mkdtemp(prefix="huisheng_"))
     try:
         page = tmp / "m.html"
-        page.write_text(page_html(d), encoding="utf-8")
-        base = [exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
-                f"--user-data-dir={tmp / 'profile'}", "--virtual-time-budget=3000"]
+        page.write_text(page_html_text, encoding="utf-8")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        dom = subprocess.run(base + ["--dump-dom", page.as_uri()], capture_output=True, text=True,
-                             encoding="utf-8", errors="ignore", timeout=60, creationflags=flags).stdout
-        m = re.search(r'data-h="(\d+)"', dom)
-        height = int(m.group(1)) if m else 2400
-        scale = 2 if height * 2 <= 16000 else max(1, 16000 // height)
-        shot = tmp / "m.png"
-        subprocess.run(base + [f"--force-device-scale-factor={scale}", f"--window-size=760,{height}",
-                               f"--screenshot={shot}", page.as_uri()],
-                       capture_output=True, timeout=60, creationflags=flags)
-        if not shot.exists():
+        out = tmp / "m.png"
+        for i, browser in enumerate(browsers):
+            base = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                    f"--user-data-dir={tmp / f'profile{i}'}", "--virtual-time-budget=3000"]
+            try:
+                dom = subprocess.run(base + [f"--window-size={width},800", "--dump-dom", page.as_uri()],
+                                     capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                                     timeout=30, creationflags=flags).stdout
+                m = re.search(r'data-h="(\d+)"', dom)
+                height = int(m.group(1)) if m else 2400
+                scale = 2 if max(height, width) * 2 <= 16000 else 1
+                subprocess.run(base + [f"--force-device-scale-factor={scale}", f"--window-size={width},{height}",
+                                       f"--screenshot={out}", page.as_uri()],
+                               capture_output=True, timeout=30, creationflags=flags)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if out.exists():
+                break
+        else:
             raise ExportError("生成图片失败")
-        img = Image.open(shot)
-        img = img.crop((0, 0, img.width, min(img.height, height * scale)))
+        img = Image.open(out)
+        img = img.crop((0, 0, min(img.width, width * scale), min(img.height, height * scale)))
         img.save(out_png, optimize=True)
         return Path(out_png)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def image(d, out_png, scope=None):
+    """把纪要渲染成长图。返回图片路径。"""
+    return shot(page_html(d, scope), out_png, 760)
 
 
 def copy_image_to_clipboard(png):
@@ -278,3 +418,11 @@ def reveal(path):
     """在资源管理器 / 访达里打开所在文件夹并选中文件。"""
     import sysutil
     sysutil.reveal(path)
+
+
+def brain_page(stage_html, css_text, width, height):
+    """脑暴画布 → 一页可截图的 HTML（界面传来的画布内容 + 样式）。"""
+    css_text = css_text.replace("url(fonts/", f"url({FONTS}/")
+    return (f"<!doctype html><html><head><meta charset=utf-8><style>{css_text}</style></head>"
+            f"<body style='margin:0;background:#0F0F0D'><div style='position:relative;width:{width}px;height:{height}px'>"
+            f"<div class='br-stage' style='position:absolute;inset:0'>{stage_html}</div></div><script>document.fonts.ready.then(()=>document.body.setAttribute('data-h',{height}))</script></body></html>")

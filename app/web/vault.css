@@ -1,0 +1,35 @@
+#page-vault{grid-template-rows:auto minmax(0,1fr);min-width:0}
+#vaultName{margin-left:auto;color:var(--fg2);font-weight:500;max-width:32%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.vault-body{display:grid;grid-template-columns:minmax(225px,23%) minmax(0,1fr);min-height:0}
+.vault-body aside{display:grid;grid-template-rows:auto minmax(0,1fr);padding:12px;gap:10px;min-height:0;border-right:1px solid var(--line);background:var(--panel)}
+#vaultSearch{min-width:0;width:100%}
+#vaultFiles{overflow:auto}
+#vaultFiles button{display:grid;width:100%;gap:5px;text-align:left;font-size:14px;border-radius:6px;padding:10px;overflow-wrap:anywhere}
+#vaultFiles button:hover,#vaultFiles button[aria-current=true]{background:var(--panel2)}
+#vaultFiles button[aria-current=true] b{color:var(--mint)}
+#vaultFiles small{color:var(--fg3);font-size:12px}
+.vault-view{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;min-height:0;min-width:0}
+.vault-view header,.vault-view footer,#vaultTray{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 18px}
+.vault-view header{border-bottom:1px solid var(--line);font-size:14px}
+#vaultFile{flex:1;min-width:0;overflow-wrap:anywhere}
+#vaultLink{font-size:12px;color:var(--mint)}
+#vaultPreview{overflow:auto;padding:16px;min-width:0;overflow-wrap:anywhere}
+#vaultPreview.mdv{width:min(100%,850px);margin:auto;height:100%;user-select:text;line-height:1.9;font-size:15px}
+#vaultPreview:has(.vd-root){padding:0}
+#vaultPreview:has(#vaultConnect){display:grid;place-items:center}
+.vault-view footer{border-top:1px solid var(--line)}
+#vaultSelected{margin-right:auto}
+#vaultTray:empty{display:none}
+#vaultTray{max-height:18vh;overflow:auto;padding-top:0}
+#vaultTray button{max-width:100%;overflow-wrap:anywhere;text-align:left;border-radius:4px;padding:5px 9px;background:var(--panel2);color:var(--fg2);font-size:12px}
+@media(max-width:760px){
+ .vault-body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(92px,23%) minmax(0,1fr)}
+ .vault-body aside{padding:5px;gap:2px}
+ #vaultFiles{display:flex;overflow:auto}
+ #vaultFiles button{width:156px;flex:none;padding:6px}
+ #vaultFiles :is(b,small){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .mode-seg button{padding-inline:6px}
+ .mode-seg{margin-left:0;flex-wrap:wrap;max-width:100%}
+ .vault-view header,.vault-view footer{padding:6px 10px}
+ #vaultName{margin-left:0}
+}
