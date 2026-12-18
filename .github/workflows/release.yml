@@ -57,7 +57,7 @@ jobs:
           fi
           unset KEYSTORE
           gradle --no-daemon -p android assembleRelease
-          apk="huisheng-v$(cat VERSION)-android-arm64.apk"
+          apk="huisheng-v$(cat VERSION)-android-arm64-preview.apk"
           cp android/build/outputs/apk/release/*.apk "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
           unzip -Z1 "$apk" > contents.txt
@@ -169,4 +169,4 @@ jobs:
           gh release create "$V" --verify-tag \
             "huisheng-$V-windows-setup.exe" "huisheng-$V-windows.zip" \
             "huisheng-$V-macos-arm64.dmg" "huisheng-$V-macos-arm64.zip" \
-            "huisheng-$V-android-arm64.apk" --title "会声 $V" --notes-file notes.md
+            "huisheng-$V-android-arm64-preview.apk" --title "会声 $V" --notes-file notes.md

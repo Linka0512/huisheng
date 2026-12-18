@@ -22,12 +22,14 @@ UV="$(command -v uv || true)"
 [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
 if [ -z "$UV" ]; then
   say_ "安装 uv（Python 包管理器）"
-  if ! curl -LsSf https://astral.sh/uv/install.sh | sh; then
+  uv_script="$(mktemp)" || fail "无法创建临时文件"
+  if ! curl -LsSf https://astral.sh/uv/install.sh -o "$uv_script" || ! sh "$uv_script"; then
     say_ "官方地址不通，改用清华镜像安装 uv"
     command -v python3 >/dev/null || fail "装不上 uv。请检查网络后重试。"
     python3 -m pip install --user -U uv -i "$PIP_MIRROR" || fail "装不上 uv。请检查网络后重试。"
     UV="$(python3 -c 'import site,os;print(os.path.join(site.USER_BASE,"bin","uv"))')"
   fi
+  rm -f "$uv_script"
   [ -z "$UV" ] && UV="$HOME/.local/bin/uv"
   [ -x "$UV" ] || fail "uv 安装后找不到，请重新运行 安装.command"
 fi

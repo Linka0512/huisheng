@@ -23,6 +23,7 @@ class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile private var recording = false
     private var current: File? = null
+    private var pendingExport: String? = null
     private lateinit var status: TextView
     private lateinit var transcript: TextView
     private lateinit var record: Button
@@ -78,6 +79,7 @@ class MainActivity : Activity() {
             }, "分享文字稿"))
         }
         saveAudio = button("导出音频") {
+            pendingExport = current?.name
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 type = "audio/wav"
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -95,7 +97,15 @@ class MainActivity : Activity() {
             addView(share, LinearLayout.LayoutParams(0, -2, 1f))
         })
         page.addView(label("录音时请保持前台，离开将停止录音。\nFunAudioLLM / FunASR · SenseVoiceSmall · sherpa-onnx", 12f))
-        showRecord(recordings().firstOrNull())
+        pendingExport = savedInstanceState?.getString("export")
+        val files = recordings()
+        showRecord(files.find { it.name == savedInstanceState?.getString("selected") } ?: files.firstOrNull())
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        state.putString("export", pendingExport)
+        state.putString("selected", current?.name)
+        super.onSaveInstanceState(state)
     }
 
     private fun recordings() = filesDir.listFiles().orEmpty()
@@ -214,9 +224,15 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code, result, data)
-        if (code != 2 || result != RESULT_OK) return
+        if (code != 2) return
+        val selected = pendingExport
+        pendingExport = null
+        if (result != RESULT_OK) return
         val uri = data?.data ?: return
-        val file = current ?: return
+        val file = recordings().find { it.name == selected } ?: run {
+            status.text = "找不到待导出的录音，请重新选择"
+            return
+        }
         worker.execute {
             try {
                 require(file.length() <= 0xffffffffL - 36)

@@ -7,7 +7,7 @@
 | Windows 10 / 11 | **`huisheng-{V}-windows-setup.exe`**（安装程序，推荐） |
 | Mac（Apple 芯片） | **`huisheng-{V}-macos-arm64.dmg`** |
 | Mac 原目录升级 | `huisheng-{V}-macos-arm64.zip` |
-| Android 8.0 及以上（ARM64） | **`huisheng-{V}-android-arm64.apk`**（预览版） |
+| Android 8.0 及以上（ARM64） | **`huisheng-{V}-android-arm64-preview.apk`**（预览版） |
 | Windows 免安装版 | `huisheng-{V}-windows.zip`（解压后双击 `安装.bat`） |
 
 **Windows**：双击安装程序，一路「下一步」。安装时会联网装运行环境（第一次 10–30 分钟，会弹出一个窗口显示进度），装完桌面上有「会声」图标。

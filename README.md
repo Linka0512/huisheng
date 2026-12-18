@@ -43,7 +43,7 @@ Mac 版和 Windows 版的区别：
 
 ## Android 预览版
 
-Android 8.0 以上的 ARM64 手机可安装 [Releases](../../releases/latest) 的 `huisheng-vX.Y.Z-android-arm64.apk`。允许麦克风权限后即可录音，切到后台会停止录音并开始分段转写。历史录音保存在应用私有目录，可重新转写、分享文字、导出 WAV。卸载会删除这些数据，请先导出。预览版使用临时签名时，不同构建无法覆盖安装。
+Android 8.0 及以上的 ARM64 手机可安装 [Releases](../../releases/latest) 的 `huisheng-vX.Y.Z-android-arm64-preview.apk`。允许麦克风权限后即可录音，切到后台会停止录音并开始分段转写。历史录音保存在应用私有目录，可重新转写、分享文字、导出 WAV。卸载会删除这些数据，请先导出。预览版使用临时签名时，不同构建无法覆盖安装。
 
 APK 内置 [SenseVoiceSmall 的 INT8 ONNX 权重](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17)，原作者为 FunAudioLLM / FunASR。使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在本机推理，无需联网。暂未移植桌面端的实时字幕、声纹、精校、AI 纪要及同步。
 
