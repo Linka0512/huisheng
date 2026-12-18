@@ -6,6 +6,16 @@
 !/.github/
 !/installer/
 !/app/
+!/android/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/libs/
+/android/src/main/assets/
+/android/local.properties
+/android/.idea/
+*.keystore
+*.jks
 !/VERSION
 !/README.md
 !/CHANGELOG.md

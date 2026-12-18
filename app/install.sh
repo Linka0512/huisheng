@@ -1,7 +1,8 @@
 #!/bin/bash
 # 会声 macOS（Apple 芯片）一键安装 / 更新：装 uv → Python 3.11 → 依赖 → ffmpeg
 # 识别模型不在这里下载，第一次启动时自动下载到 data/models。
-cd "$(dirname "$0")/.." || exit 1
+APP_DIR="$(cd "$(dirname "$0")" && pwd)" || exit 1
+cd "${HUISHENG_RUNTIME:-$APP_DIR/..}" || exit 1
 BASE="$(pwd)"
 
 say_() { printf '\n\033[36m==> %s\033[0m\n' "$1"; }
@@ -52,9 +53,14 @@ fi
 
 # 4. 其余依赖 + ffmpeg（导入音视频要用；用 pip 包自带的，不需要 Homebrew）
 say_ "安装其余依赖"
-pipi -r app/requirements.txt "imageio-ffmpeg==0.8.2" || fail "依赖安装失败，请检查网络后重新运行 安装.command"
+pipi -r "$APP_DIR/requirements.txt" "imageio-ffmpeg==0.8.2" || fail "依赖安装失败，请检查网络后重新运行 安装.command"
 FF="$("$PY" -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())' 2>/dev/null)"
-[ -n "$FF" ] && ln -sf "$FF" .venv/bin/ffmpeg
+[ -x "$FF" ] && ln -sf "$FF" .venv/bin/ffmpeg || fail "ffmpeg 安装失败"
+
+# DMG 版的程序包只读，运行环境安装在用户目录。
+if [ -n "${HUISHENG_RUNTIME:-}" ]; then
+  exit 0
+fi
 
 # 5. 下载来的文件带“隔离”标记，会被系统拦住；去掉本文件夹里的标记
 xattr -dr com.apple.quarantine "$BASE" 2>/dev/null || true

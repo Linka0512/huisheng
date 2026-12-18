@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+version="$(cat VERSION)"
+stage="$(mktemp -d)"
+bundle="$stage/会声.app"
+resources="$bundle/Contents/Resources"
+osacompile -o "$bundle" .github/scripts/bundle.applescript
+mkdir -p "$resources/huisheng"
+git archive HEAD app LICENSE VERSION | tar -xf - -C "$resources/huisheng"
+cp .github/scripts/launch-mac.sh "$resources/"
+pl="$bundle/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string com.linka.huisheng "$pl"
+plutil -replace CFBundleShortVersionString -string "$version" "$pl"
+plutil -replace CFBundleVersion -string "$version" "$pl"
+plutil -replace NSMicrophoneUsageDescription -string "会声需要使用麦克风录制会议并在本机转写。" "$pl"
+plutil -lint "$pl"
+bash -n "$resources/launch-mac.sh"
+codesign --force --sign - "$bundle"
+codesign --verify --deep --strict "$bundle"
+ln -s /Applications "$stage/Applications"
+image="huisheng-v$version-macos-arm64.dmg"
+hdiutil create -volname 会声 -srcfolder "$stage" -format UDZO "$image"
+hdiutil verify "$image"
