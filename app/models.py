@@ -107,6 +107,29 @@ def embed(audio16k: np.ndarray) -> np.ndarray:
     return e / (np.linalg.norm(e) + 1e-8)
 
 
+def trim_speech(audio16k: np.ndarray, min_rms: float = 0.008) -> np.ndarray:
+    """去掉声纹片段首尾的静音，避免录音底噪影响 CAM++ 向量。"""
+    x = np.asarray(audio16k, dtype=np.float32).reshape(-1)
+    if len(x) < SR // 2:
+        return x
+    frame = max(160, SR // 50)
+    n = len(x) // frame
+    rms = np.sqrt(np.mean(x[:n * frame].reshape(n, frame) ** 2, axis=1))
+    # 相对底噪和绝对阈值取较大值，避免空调声被当成语音。
+    threshold = max(float(min_rms), float(np.percentile(rms, 25)) * 2.2)
+    voiced = np.flatnonzero(rms >= threshold)
+    if not len(voiced):
+        return x
+    left = max(0, int(voiced[0]) - 2) * frame
+    right = min(n, int(voiced[-1]) + 3) * frame
+    return x[left:right] if right - left >= SR // 2 else x
+
+
+def embed_robust(audio16k: np.ndarray) -> np.ndarray:
+    """从有效语音区域提取声纹，保留原始 embed 作为单次模型调用入口。"""
+    return embed(trim_speech(audio16k))
+
+
 def cos(a, b):
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8))
 
@@ -178,7 +201,8 @@ class VoiceprintDB:
         if not scores:
             return None, -1.0
         score, best = scores[0]
-        second = scores[1][0] if len(scores) > 1 else -1.0
+        # 只有一个已存声纹时也必须有足够高的绝对分数，不能让“最像的人”变成默认人。
+        second = scores[1][0] if len(scores) > 1 else 0.0
         return (best, score) if score >= th and score - second >= margin else (None, score)
 
 

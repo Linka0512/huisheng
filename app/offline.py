@@ -62,7 +62,7 @@ def _diarize(audio, sents, num_speakers=None):
     for i, s in enumerate(sents):
         a = audio[int(s["start"] * SR / 1000): int(s["end"] * SR / 1000)]
         if len(a) >= SR * 0.8:
-            embs[i] = models.embed(a[:SR * 15])
+            embs[i] = models.embed_robust(a[:SR * 15])
     reliable = [i for i in range(n) if embs[i] is not None and durs[i] >= 1.2] or                [i for i in range(n) if embs[i] is not None]
     labels = {}
     if len(reliable) == 1:

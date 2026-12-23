@@ -73,7 +73,7 @@ PARTIAL_INTERVAL = 0.8                    # 说话过程中每隔多少秒刷新
 MAX_SEGMENT_SEC = 15.0                    # 单句最长时长，超过则强制断句
 VAD_END_SILENCE_MS = 500                  # 停顿多久算一句话结束（越小越容易在换人处断开）
 NEW_SPK_MIN_SEC = 2.0                     # 至少这么长的一句话，才可能被认成“新的说话人”
-MERGE_TH = 0.60                           # 实时：两个说话人的声纹相似度超过它就合并成一个人
+MERGE_TH = 0.72                           # 实时：保守合并，避免不同的人被合成一人
 MIN_SPK_SEC = 1.0                         # 短于此时长的片段不单独判断说话人
 
 # ---- 会后精校 ----
@@ -81,11 +81,11 @@ OFFLINE_ASR_MODEL = "paraformer-zh"       # Paraformer-large（支持热词）
 PUNC_MODEL = "ct-punc"
 
 # ---- 说话人匹配阈值（余弦相似度）----
-ENROLLED_MATCH_TH = 0.62                  # 与声纹库中某人匹配的阈值（宁可不认，也不认错）
+ENROLLED_MATCH_TH = 0.68                  # 与声纹库中某人匹配的阈值（宁可不认，也不认错）
 ENROLLED_MARGIN = 0.12                    # 最像的人要比第二像的人高出这么多，才算认出
 LIVE_NAME_MIN_SEC = 2.0                   # 实时字幕里，至少这么长的一句话才拿去和声纹库比对
-ONLINE_CLUSTER_TH = 0.50                  # 实时聚类：归为已有说话人的阈值
-OFFLINE_CLUSTER_TH = 0.45                 # 精校聚类：两段声音相似度高于此值视为同一人
+ONLINE_CLUSTER_TH = 0.60                  # 实时聚类：归为已有说话人的阈值
+OFFLINE_CLUSTER_TH = 0.58                 # 精校聚类：两段声音相似度高于此值视为同一人
 
 SETTINGS_FILE = data_path("settings.json")
 LANGUAGES = {                             # 设置项 -> (实时 SenseVoice 语种, 精校用的模型)

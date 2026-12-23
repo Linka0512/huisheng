@@ -97,7 +97,7 @@ class OnlineSpeakers:
         """说话过程中的临时判断：不更新聚类，认不出返回 None。"""
         if len(audio) < SR * 1.5:
             return None
-        emb = models.embed(audio[-SR * 8:])
+        emb = models.embed_robust(audio[-SR * 8:])
         if len(audio) >= SR * LIVE_NAME_MIN_SEC:
             name, _ = self.db.match(emb)
             if name:
@@ -109,7 +109,7 @@ class OnlineSpeakers:
         sec = len(audio) / SR
         if sec < MIN_SPK_SEC:
             return self.last or "说话人?"
-        emb = models.embed(audio[-SR * 10:])
+        emb = models.embed_robust(audio[-SR * 10:])
         label = None
         if sec >= LIVE_NAME_MIN_SEC:
             name, _ = self.db.match(emb)
